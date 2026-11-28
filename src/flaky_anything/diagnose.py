@@ -249,3 +249,25 @@ def minimise(
         edge=edge,
         replays=replays,
     )
+
+
+SINGLE_KNOB = {"tz": "tz", "hash_seed": "seed:hash", "random_seed": "seed:random"}
+
+
+def classify(replay: Replay, ablation: Ablation | None, minimal: Minimal | None) -> str:
+    """Root-cause category (ground_truth.toml vocabulary) from the diagnosis evidence."""
+    if not replay.deterministic or ablation is None or minimal is None:
+        return "uncontrolled"
+    knobs = ablation.necessary_knobs
+    if not knobs:  # fails with every knob at baseline: what made it pass is outside our knobs
+        return "uncontrolled"
+    if len(knobs) > 1:
+        return "combined"
+    knob = knobs[0]
+    if knob == "order":
+        if minimal.capped:
+            return "order:combined"
+        return "order:brittle" if minimal.brittle else "order:victim"
+    if knob == "clock":
+        return f"time:{minimal.edge or 'ordinary'}"
+    return SINGLE_KNOB[knob]
