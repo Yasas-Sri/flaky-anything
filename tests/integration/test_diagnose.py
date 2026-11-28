@@ -1,10 +1,11 @@
-"""replay() against a generated project, in real subprocesses."""
+"""replay() and ablate() against a generated project, in real subprocesses."""
 
 from pathlib import Path
 
 import pytest
 
-from flaky_anything.diagnose import replay
+from flaky_anything.config import OrderSpec
+from flaky_anything.diagnose import ablate, replay
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.knobs.registry import baseline_config
 from flaky_anything.store import Store
@@ -59,3 +60,14 @@ def test_bad_input_is_refused(project: Path) -> None:
             replay(baseline_config([TZ]), TZ, project, store, runs=0)
         with pytest.raises(ValueError, match="not part of"):
             replay(baseline_config([TZ]), ALT, project, store)
+
+
+def test_ablation_keeps_only_the_time_zone(project: Path) -> None:
+    sampled = baseline_config([ALT, TZ]).model_copy(
+        update={"tz": "Asia/Kolkata", "hash_seed": 7, "order": OrderSpec(mode="shuffle", seed=1)}
+    )
+    with Store(project) as store:
+        result = ablate(sampled, TZ, [TZ], project, store, runs=3, jobs=3)
+    assert result.necessary_knobs == ["tz"]
+    assert result.config == baseline_config([TZ]).model_copy(update={"tz": "Asia/Kolkata"})
+    assert [s.knob for s in result.steps] == ["order", "hash_seed", "tz"]
