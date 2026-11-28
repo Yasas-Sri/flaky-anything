@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from flaky_anything.config import OrderSpec
-from flaky_anything.diagnose import Ablation, ablate, minimise, replay
+from flaky_anything.diagnose import Ablation, ablate, diagnose, load_diagnosis, minimise, replay
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import baseline_config
@@ -106,3 +106,36 @@ def test_order_minimisation_finds_polluter_and_state_setter(
         m = minimise(abl, victim, SEL, tmp_path, store, runs=2, jobs=2)
     assert (m.polluter, m.state_setter, m.brittle) == (polluter, setter, setter is not None)
     assert m.config.nodeids == ([polluter, victim] if polluter else [victim])
+
+
+def test_diagnose_orchestrates_and_persists(tmp_path: Path) -> None:
+    (tmp_path / "test_o.py").write_text(ORDER_FILE)
+    failing = explicit(baseline_config(SEL), [A, POLLUTER, B, VICTIM])
+    with Store(tmp_path) as store:
+        replay(failing, VICTIM, tmp_path, store, runs=1)  # what a hunt leaves behind
+    d = diagnose(tmp_path, VICTIM, replays=2, bisect_replays=2, jobs=2)
+    assert (d.category, d.polluter, d.necessary_knobs) == ("order:victim", POLLUTER, ["order"])
+    assert d.config_id == failing.config_id
+    assert d.measured_rate == 1
+    assert d.signature_id is not None
+    assert d.minimal_config == explicit(failing, [POLLUTER, VICTIM])
+    assert d.explanation == ["order: as listed"]
+    assert load_diagnosis(tmp_path, VICTIM) == d
+
+
+def test_uncontrolled_stops_after_replay(project: Path) -> None:
+    cfg = baseline_config([ALT])
+    with Store(project) as store:
+        replay(cfg, ALT, project, store, runs=1)  # run 1 passes (n=0)...
+        replay(cfg, ALT, project, store, runs=1)  # ...run 2 fails: a stored failure
+    d = diagnose(project, ALT, replays=4)
+    assert d.category == "uncontrolled"
+    assert d.measured_rate == 0.5
+    assert (d.ablation, d.minimal, d.minimal_config) == (None, None, None)
+
+
+def test_diagnose_needs_a_stored_failure(project: Path) -> None:
+    with pytest.raises(FlakyAnythingError, match="no stored failure"):
+        diagnose(project, TZ)
+    with pytest.raises(FlakyAnythingError, match="no diagnosis"):
+        load_diagnosis(project, TZ)

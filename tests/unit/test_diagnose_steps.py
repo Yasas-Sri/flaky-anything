@@ -5,6 +5,7 @@ import itertools
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -18,10 +19,11 @@ from flaky_anything.diagnose import (
     ddmin,
     minimise,
     replay,
+    reset,
 )
 from flaky_anything.knobs.clock import BASELINE_INSTANT
 from flaky_anything.knobs.order import explicit
-from flaky_anything.knobs.registry import baseline_config
+from flaky_anything.knobs.registry import KNOBS, baseline_config
 from flaky_anything.runner import TrialResult
 from flaky_anything.store import Store
 from flaky_anything.trial_plugin import NodeResult
@@ -235,3 +237,28 @@ def test_ddmin_stops_at_the_cap_with_a_still_failing_set() -> None:
     assert capped
     assert len(seen) == 3
     assert {"t0", "t15"} <= set(combo)
+
+
+def test_tz_reset_keeps_the_local_wall_time() -> None:
+    tz = next(k for k in KNOBS if k.name == "tz")
+    kolkata_month_end = datetime(2027, 1, 31, 18, 29, 59, 500_000, tzinfo=timezone.utc)
+    cfg = BASE.model_copy(
+        update={"tz": "Asia/Kolkata", "clock": ClockSpec(instant=kolkata_month_end)}
+    )
+    out = reset(cfg, tz, SEL)
+    assert out.tz == "UTC"
+    assert out.clock.instant == datetime(2027, 1, 31, 23, 59, 59, 500_000, tzinfo=timezone.utc)
+
+
+def test_month_end_seen_in_another_zone_is_a_clock_bug(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    def at_local_month_end(c: TrialConfig) -> bool:
+        assert c.clock.instant is not None
+        local = c.clock.instant.astimezone(ZoneInfo(c.tz or "UTC"))
+        return (local.day, local.hour, local.minute) == (31, 23, 59)
+
+    fake(at_local_month_end)
+    sampled = ClockSpec(instant=datetime(2027, 1, 31, 18, 29, 59, 500_000, tzinfo=timezone.utc))
+    cfg = SAMPLED.model_copy(update={"tz": "Asia/Kolkata", "clock": sampled})
+    assert run(tmp_path, cfg).necessary_knobs == ["clock"]

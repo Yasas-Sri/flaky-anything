@@ -2,8 +2,10 @@
 
 import sys
 from collections.abc import Callable, Sequence
+from datetime import timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
@@ -14,6 +16,7 @@ from flaky_anything.knobs.base import Knob, replace
 from flaky_anything.knobs.clock import edge_class
 from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import KNOBS
+from flaky_anything.selection import collect
 from flaky_anything.store import Store
 
 REPLAYS = 10
@@ -84,10 +87,20 @@ class Ablation(BaseModel):
 
 def reset(config: TrialConfig, knob: Knob[Any], selection: Sequence[str]) -> TrialConfig:
     """`config` with `knob` at baseline. The order knob covers which tests run too: its baseline
-    is the whole `selection` in collection order, what plain `pytest` runs (D34)."""
+    is the whole `selection` in collection order, what plain `pytest` runs (D34). The tz reset
+    keeps the clock's local wall time (D39)."""
     if knob.name == "order":
         return replace(config, nodeids=list(selection), order=OrderSpec())
-    return knob.apply(config, knob.baseline())
+    reset_config = knob.apply(config, knob.baseline())
+    instant = config.clock.instant
+    if knob.name == "tz" and instant is not None:
+        # Clock edges are local (D28): keep the wall time, so a month-end bug seen in Kolkata is
+        # still at month end in UTC and stays a clock bug, not a tz one (D39).
+        wall = instant.astimezone(ZoneInfo(config.tz or "UTC")).replace(tzinfo=timezone.utc)
+        reset_config = replace(
+            reset_config, clock=config.clock.model_copy(update={"instant": wall})
+        )
+    return reset_config
 
 
 def ablate(
@@ -271,3 +284,95 @@ def classify(replay: Replay, ablation: Ablation | None, minimal: Minimal | None)
     if knob == "clock":
         return f"time:{minimal.edge or 'ordinary'}"
     return SINGLE_KNOB[knob]
+
+
+class Diagnosis(BaseModel):
+    """Why `nodeid` fails, with the evidence (every replay is a stored trial)."""
+
+    nodeid: str
+    category: str
+    config_id: str  # the failing config that was diagnosed
+    measured_rate: float  # its replay fail rate
+    signature_id: str | None  # failure signature in that config's first failing trial
+    necessary_knobs: list[str] = []
+    minimal_config: TrialConfig | None = None  # None when uncontrolled: nothing to reproduce
+    polluter: str | None = None
+    state_setter: str | None = None
+    combination: list[str] = []
+    explanation: list[str] = []  # Knob.describe of each necessary knob in the minimal config
+    replay: Replay
+    ablation: Ablation | None = None
+    minimal: Minimal | None = None
+
+
+def diagnose(
+    project_root: Path,
+    nodeid: str,
+    config_id: str | None = None,
+    replays: int = REPLAYS,
+    bisect_replays: int = BISECT_REPLAYS,
+    jobs: int = 1,
+    python: str = sys.executable,
+) -> Diagnosis:
+    """Replay → ablate → minimise → classify one failing config of `nodeid` (default: the
+    oldest it failed under), and persist the result as the node id's latest diagnosis."""
+    with Store(project_root) as store:
+        if config_id is None:
+            failing = store.failing_config_ids(nodeid)
+            if not failing:
+                raise FlakyAnythingError(
+                    f"no stored failure of {nodeid}",
+                    hint="run `flaky-anything hunt` first, or pass --config-id",
+                )
+            config_id = failing[0]
+        config = store.config(config_id)
+        trial = store.failing_trial(config_id, nodeid)
+        sig = store.signature_of(trial.trial_id, nodeid) if trial else None
+        rep = replay(config, nodeid, project_root, store, replays, jobs, python)
+        result = Diagnosis(
+            nodeid=nodeid,
+            category=classify(rep, None, None),
+            config_id=config_id,
+            measured_rate=rep.rate,
+            signature_id=sig.id if sig else None,
+            replay=rep,
+        )
+        if rep.deterministic:
+            selection = collect(project_root, python=python)
+            if nodeid not in selection:
+                raise FlakyAnythingError(
+                    f"{nodeid} is not collected any more", hint="check the node id"
+                )
+            abl = ablate(config, nodeid, selection, project_root, store, replays, jobs, python)
+            mini = minimise(
+                abl, nodeid, selection, project_root, store, bisect_replays, jobs, python
+            )
+            result = result.model_copy(
+                update={
+                    "category": classify(rep, abl, mini),
+                    "necessary_knobs": abl.necessary_knobs,
+                    "minimal_config": mini.config,
+                    "polluter": mini.polluter,
+                    "state_setter": mini.state_setter,
+                    "combination": mini.combination,
+                    "explanation": [
+                        k.describe(getattr(mini.config, k.name))
+                        for k in KNOBS
+                        if k.name in abl.necessary_knobs
+                    ],
+                    "ablation": abl,
+                    "minimal": mini,
+                }
+            )
+        store.save_diagnosis(nodeid, result.model_dump_json())
+    return result
+
+
+def load_diagnosis(project_root: Path, nodeid: str) -> Diagnosis:
+    with Store(project_root) as store:
+        raw = store.load_diagnosis(nodeid)
+    if raw is None:
+        raise FlakyAnythingError(
+            f"no diagnosis of {nodeid}", hint=f"run `flaky-anything diagnose {nodeid}` first"
+        )
+    return Diagnosis.model_validate_json(raw)

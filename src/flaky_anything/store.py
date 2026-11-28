@@ -45,6 +45,10 @@ CREATE TABLE outcomes (
 );
 CREATE INDEX outcomes_nodeid ON outcomes(nodeid);
 """
+# Added after v1 shipped; IF NOT EXISTS lets v1 stores gain it without a version bump.
+DIAGNOSES = """
+CREATE TABLE IF NOT EXISTS diagnoses (nodeid TEXT PRIMARY KEY, diagnosis_json TEXT NOT NULL);
+"""
 
 
 class Signature(BaseModel):
@@ -71,6 +75,8 @@ class Store:
                 f"{path} has schema version {version}, expected {SCHEMA_VERSION}",
                 hint=f"delete {path} (it only caches past trials) and re-run",
             )
+        with self.conn:
+            self.conn.executescript(DIAGNOSES)
 
     def __enter__(self) -> "Store":
         return self
@@ -183,6 +189,19 @@ class Store:
             (config_id, nodeid),
         ).fetchone()
         return None if row is None else self.load_trial(row[0])
+
+    def save_diagnosis(self, nodeid: str, diagnosis_json: str) -> None:
+        """Latest diagnosis of `nodeid` (a re-diagnosis replaces it; its trials stay)."""
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO diagnoses VALUES (?, ?)", (nodeid, diagnosis_json)
+            )
+
+    def load_diagnosis(self, nodeid: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT diagnosis_json FROM diagnoses WHERE nodeid = ?", (nodeid,)
+        ).fetchone()
+        return None if row is None else str(row[0])
 
     def signature_of(self, trial_id: str, nodeid: str) -> Signature | None:
         row = self.conn.execute(
