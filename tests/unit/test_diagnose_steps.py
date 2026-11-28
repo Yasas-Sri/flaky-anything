@@ -10,7 +10,15 @@ import pytest
 
 from flaky_anything import hunt
 from flaky_anything.config import ClockSpec, OrderSpec, TrialConfig
-from flaky_anything.diagnose import Ablation, Minimal, ablate, bisect, minimise, replay
+from flaky_anything.diagnose import (
+    Ablation,
+    Minimal,
+    ablate,
+    bisect,
+    ddmin,
+    minimise,
+    replay,
+)
 from flaky_anything.knobs.clock import BASELINE_INSTANT
 from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import baseline_config
@@ -160,14 +168,20 @@ def test_brittle_victim_gets_a_state_setter(fake: Callable[[Fails], None], tmp_p
     assert m.polluter is None
 
 
-def test_no_single_polluter_leaves_the_config_alone(
+def test_no_single_polluter_falls_back_to_ddmin(
     fake: Callable[[Fails], None], tmp_path: Path
 ) -> None:
     fake(lambda c: before(c, A) and before(c, P))
-    cfg = explicit(BASE, [A, B, P, V])
-    m = shrink(tmp_path, ["order"], cfg)
-    assert m.polluter is None
-    assert m.config == cfg
+    m = shrink(tmp_path, ["order"], explicit(BASE, [A, B, S, P, C, V]))
+    assert (m.polluter, m.combination, m.capped) == (None, [A, P], False)
+    assert m.config == explicit(BASE, [A, P, V])
+
+
+def test_brittle_victim_needing_two_setters(fake: Callable[[Fails], None], tmp_path: Path) -> None:
+    fake(lambda c: not (before(c, A) and before(c, S)))
+    m = shrink(tmp_path, ["order"], explicit(BASE, [V]))
+    assert (m.brittle, m.state_setter, m.combination) == (True, None, [A, S])
+    assert m.config == explicit(BASE, [V])
 
 
 def test_clock_edge_is_named_in_the_trials_zone(
@@ -194,3 +208,30 @@ def test_bisect_edges() -> None:
     assert bisect([], lambda c: True) is None
     assert bisect(["x"], lambda c: False) is None
     assert bisect(["x", "y", "z"], lambda c: "z" in c) == "z"
+
+
+def test_ddmin_finds_a_one_minimal_subset_in_run_order() -> None:
+    items = [f"t{i}" for i in range(8)]
+    calls: list[list[str]] = []
+
+    def keeps(sub: list[str]) -> bool:
+        calls.append(sub)
+        return {"t1", "t5", "t6"} <= set(sub)
+
+    assert ddmin(items, keeps, max_checks=100) == (["t1", "t5", "t6"], False)
+    assert ddmin(["x"], keeps) == (["x"], False)  # nothing to shrink, no checks
+    assert len(calls) <= 100
+
+
+def test_ddmin_stops_at_the_cap_with_a_still_failing_set() -> None:
+    items = [f"t{i}" for i in range(16)]
+    seen: list[list[str]] = []
+
+    def keeps(sub: list[str]) -> bool:
+        seen.append(sub)
+        return {"t0", "t15"} <= set(sub)
+
+    combo, capped = ddmin(items, keeps, max_checks=3)
+    assert capped
+    assert len(seen) == 3
+    assert {"t0", "t15"} <= set(combo)

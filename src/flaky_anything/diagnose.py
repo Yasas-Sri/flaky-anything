@@ -18,6 +18,7 @@ from flaky_anything.store import Store
 
 REPLAYS = 10
 BISECT_REPLAYS = 3  # R': each bisection step, so residual noise cannot steer the search
+DDMIN_CHECKS = 50  # ddmin is O(n²) steps; x BISECT_REPLAYS trials, then report order:combined
 DETERMINISTIC = 0.9  # replay fail rate at/above which the knobs explain the failure
 
 
@@ -136,6 +137,9 @@ class Minimal(BaseModel):
     brittle: bool = False  # the victim fails alone: it needs another test to pass
     state_setter: str | None = None  # [state_setter, victim] passes
     edge: str | None = None  # clock edge class of the instant, in the trial's tz
+    # No single polluter/state-setter: the smallest set of tests found that does it together.
+    combination: list[str] = []
+    capped: bool = False  # ddmin hit DDMIN_CHECKS: `combination` is small, not proven minimal
     replays: list[Replay] = []
 
 
@@ -154,6 +158,30 @@ def bisect(candidates: Sequence[str], keeps: Callable[[list[str]], bool]) -> str
         else:
             return None
     return cands[0] if cands else None
+
+
+def ddmin(
+    candidates: Sequence[str], keeps: Callable[[list[str]], bool], max_checks: int = DDMIN_CHECKS
+) -> tuple[list[str], bool]:
+    """Zeller's ddmin: a 1-minimal subset (run order kept) with keeps(subset), and whether
+    `max_checks` stopped it early. The caller knows keeps(candidates) holds."""
+    cands, n, checks = list(candidates), 2, 0
+    while len(cands) >= 2:
+        size = -(-len(cands) // n)  # ceil
+        chunks = [cands[i : i + size] for i in range(0, len(cands), size)]
+        complements = [[c for c in cands if c not in ch] for ch in chunks] if n > 2 else []
+        for i, sub in enumerate(chunks + complements):
+            if checks == max_checks:
+                return cands, True
+            checks += 1
+            if keeps(sub):
+                cands, n = sub, (2 if i < len(chunks) else max(n - 1, 2))
+                break
+        else:
+            if n >= len(cands):
+                break
+            n = min(2 * n, len(cands))
+    return cands, False
 
 
 def minimise(
@@ -186,12 +214,38 @@ def minimise(
         return Minimal(config=alone if fails_alone else cfg, edge=edge, replays=replays)
     if fails_alone:  # brittle: collection order passes, so a state-setter runs before it there
         before = list(selection[: list(selection).index(nodeid)])
-        setter = bisect(before, lambda c: not check([*c, nodeid]).failed_trial_ids)
-        return Minimal(config=alone, brittle=True, state_setter=setter, edge=edge, replays=replays)
+
+        def passes(c: list[str]) -> bool:
+            return not check([*c, nodeid]).failed_trial_ids
+
+        setter = bisect(before, passes)
+        combo, capped = ([], False) if setter else ddmin(before, passes)
+        return Minimal(
+            config=alone,
+            brittle=True,
+            state_setter=setter,
+            combination=combo,
+            capped=capped,
+            edge=edge,
+            replays=replays,
+        )
     trial = store.failing_trial(cfg.config_id, nodeid)
     if trial is None:
         raise ValueError(f"no stored failing trial of {cfg.config_id} for {nodeid}")
     ran = [r.nodeid for r in trial.results]
-    polluter = bisect(ran[: ran.index(nodeid)], lambda c: check([*c, nodeid]).deterministic)
-    config = explicit(cfg, [polluter, nodeid]) if polluter else cfg
-    return Minimal(config=config, polluter=polluter, edge=edge, replays=replays)
+    candidates = ran[: ran.index(nodeid)]
+
+    def fails(c: list[str]) -> bool:
+        return check([*c, nodeid]).deterministic
+
+    polluter = bisect(candidates, fails)
+    combo, capped = ([], False) if polluter else ddmin(candidates, fails)
+    config = explicit(cfg, [polluter, nodeid] if polluter else [*combo, nodeid])
+    return Minimal(
+        config=config,
+        polluter=polluter,
+        combination=combo,
+        capped=capped,
+        edge=edge,
+        replays=replays,
+    )
