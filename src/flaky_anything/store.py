@@ -174,6 +174,16 @@ class Store:
         ).fetchall()
         return list(dict.fromkeys(r[0] for r in rows))
 
+    def failing_trial(self, config_id: str, nodeid: str) -> TrialResult | None:
+        """Oldest trial of `config_id` in which `nodeid` failed (results are in run order)."""
+        row = self.conn.execute(
+            "SELECT t.trial_id FROM outcomes o JOIN trials t ON t.trial_id = o.trial_id "
+            "WHERE t.config_id = ? AND o.nodeid = ? "
+            "AND o.outcome IN ('failed', 'timeout', 'error') ORDER BY t.rowid LIMIT 1",
+            (config_id, nodeid),
+        ).fetchone()
+        return None if row is None else self.load_trial(row[0])
+
     def signature_of(self, trial_id: str, nodeid: str) -> Signature | None:
         row = self.conn.execute(
             "SELECT s.id, s.exc_type, s.normalized_frames, s.sample_longrepr FROM outcomes o "

@@ -1,4 +1,5 @@
-"""ablate() with a fake trial runner: the failure is a pure function of the config."""
+"""ablate() and minimise() with a fake trial runner: the failure is a pure function of the
+config, and the run order is `config.nodeids`."""
 
 import itertools
 from collections.abc import Callable, Sequence
@@ -9,8 +10,9 @@ import pytest
 
 from flaky_anything import hunt
 from flaky_anything.config import ClockSpec, OrderSpec, TrialConfig
-from flaky_anything.diagnose import Ablation, ablate
+from flaky_anything.diagnose import Ablation, Minimal, ablate, bisect, minimise, replay
 from flaky_anything.knobs.clock import BASELINE_INSTANT
+from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import baseline_config
 from flaky_anything.runner import TrialResult
 from flaky_anything.store import Store
@@ -120,3 +122,75 @@ def test_kept_knob_is_retested_after_a_later_drop(
 def test_victim_must_be_in_the_selection(fake: Callable[[Fails], None], tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="selection"):
         run(tmp_path, selection=[P])
+
+
+A, S, B, C = "t.py::a", "t.py::setter", "t.py::b", "t.py::c"
+SEL = [A, S, V, B, P, C]  # collection order: passes for every fake below
+BASE = baseline_config(SEL)
+
+
+def before(c: TrialConfig, first: str) -> bool:
+    return first in c.nodeids and c.nodeids.index(first) < c.nodeids.index(V)
+
+
+def shrink(tmp_path: Path, necessary: list[str], config: TrialConfig) -> Minimal:
+    with Store(tmp_path) as store:
+        replay(config, V, tmp_path, store, runs=1)  # what diagnose has stored before minimising
+        abl = Ablation(necessary_knobs=necessary, config=config, steps=[])
+        return minimise(abl, V, SEL, tmp_path, store, runs=2)
+
+
+def test_polluter_is_bisected_from_the_tests_that_ran_before(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    fake(lambda c: before(c, P))
+    m = shrink(tmp_path, ["order"], explicit(BASE, [A, P, B, S, V, C]))
+    assert m.polluter == P
+    assert m.config == explicit(BASE, [P, V])
+    assert not m.brittle
+    assert all(len(r.trial_ids) == 2 for r in m.replays)
+
+
+def test_brittle_victim_gets_a_state_setter(fake: Callable[[Fails], None], tmp_path: Path) -> None:
+    fake(lambda c: not before(c, S))
+    m = shrink(tmp_path, ["order"], explicit(BASE, [V]))
+    assert m.brittle
+    assert m.state_setter == S
+    assert m.config == explicit(BASE, [V])
+    assert m.polluter is None
+
+
+def test_no_single_polluter_leaves_the_config_alone(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    fake(lambda c: before(c, A) and before(c, P))
+    cfg = explicit(BASE, [A, B, P, V])
+    m = shrink(tmp_path, ["order"], cfg)
+    assert m.polluter is None
+    assert m.config == cfg
+
+
+def test_clock_edge_is_named_in_the_trials_zone(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    kolkata_month_end = ClockSpec(
+        instant=datetime(2027, 1, 31, 18, 29, 59, 500_000, tzinfo=timezone.utc)
+    )
+    fake(lambda c: c.clock == kolkata_month_end)
+    cfg = BASE.model_copy(update={"tz": "Asia/Kolkata", "clock": kolkata_month_end})
+    m = shrink(tmp_path, ["clock"], cfg)
+    assert m.edge == "month_end"
+    assert m.config == explicit(cfg, [V])  # order not needed: the victim alone
+
+
+def test_victim_alone_is_kept_only_if_it_still_fails(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    fake(lambda c: A in c.nodeids)
+    assert shrink(tmp_path, [], BASE).config == BASE
+
+
+def test_bisect_edges() -> None:
+    assert bisect([], lambda c: True) is None
+    assert bisect(["x"], lambda c: False) is None
+    assert bisect(["x", "y", "z"], lambda c: "z" in c) == "z"

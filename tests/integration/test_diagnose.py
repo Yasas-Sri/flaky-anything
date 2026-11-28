@@ -1,12 +1,13 @@
-"""replay() and ablate() against a generated project, in real subprocesses."""
+"""replay(), ablate() and minimise() against generated projects, in real subprocesses."""
 
 from pathlib import Path
 
 import pytest
 
 from flaky_anything.config import OrderSpec
-from flaky_anything.diagnose import ablate, replay
+from flaky_anything.diagnose import Ablation, ablate, minimise, replay
 from flaky_anything.errors import FlakyAnythingError
+from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import baseline_config
 from flaky_anything.store import Store
 
@@ -71,3 +72,37 @@ def test_ablation_keeps_only_the_time_zone(project: Path) -> None:
     assert result.necessary_knobs == ["tz"]
     assert result.config == baseline_config([TZ]).model_copy(update={"tz": "Asia/Kolkata"})
     assert [s.knob for s in result.steps] == ["order", "hash_seed", "tz"]
+
+
+# Shared module state, file order = collection order, which passes.
+ORDER_FILE = """
+STATE = {}
+def test_a(): pass
+def test_setter(): STATE["ready"] = True
+def test_victim(): assert "dirty" not in STATE
+def test_brittle(): assert STATE.get("ready")
+def test_b(): pass
+def test_polluter(): STATE["dirty"] = True
+"""
+SEL = [f"test_o.py::test_{n}" for n in ("a", "setter", "victim", "brittle", "b", "polluter")]
+A, SETTER, VICTIM, BRITTLE, B, POLLUTER = SEL
+
+
+@pytest.mark.parametrize(
+    ("victim", "failing_order", "polluter", "setter"),
+    [
+        (VICTIM, [A, POLLUTER, B, SETTER, VICTIM], POLLUTER, None),
+        (BRITTLE, [BRITTLE], None, SETTER),
+    ],
+)
+def test_order_minimisation_finds_polluter_and_state_setter(
+    tmp_path: Path, victim: str, failing_order: list[str], polluter: str | None, setter: str | None
+) -> None:
+    (tmp_path / "test_o.py").write_text(ORDER_FILE)
+    cfg = explicit(baseline_config(SEL), failing_order)
+    with Store(tmp_path) as store:
+        assert replay(cfg, victim, tmp_path, store, runs=1).deterministic
+        abl = Ablation(necessary_knobs=["order"], config=cfg, steps=[])
+        m = minimise(abl, victim, SEL, tmp_path, store, runs=2, jobs=2)
+    assert (m.polluter, m.state_setter, m.brittle) == (polluter, setter, setter is not None)
+    assert m.config.nodeids == ([polluter, victim] if polluter else [victim])

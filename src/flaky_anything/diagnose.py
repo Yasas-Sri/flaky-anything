@@ -1,7 +1,7 @@
 """Replay + knob ablation + polluter bisection -> Diagnosis (ARCHITECTURE.md §Diagnosis)."""
 
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -11,10 +11,13 @@ from flaky_anything.config import OrderSpec, TrialConfig
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.hunt import FAILING, Budget, run_and_store
 from flaky_anything.knobs.base import Knob, replace
+from flaky_anything.knobs.clock import edge_class
+from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import KNOBS
 from flaky_anything.store import Store
 
 REPLAYS = 10
+BISECT_REPLAYS = 3  # R': each bisection step, so residual noise cannot steer the search
 DETERMINISTIC = 0.9  # replay fail rate at/above which the knobs explain the failure
 
 
@@ -123,3 +126,72 @@ def ablate(
                 kept = True
     names = [k.name for k in knobs if k.name in necessary]
     return Ablation(necessary_knobs=names, config=config, steps=steps)
+
+
+class Minimal(BaseModel):
+    """The smallest config found that still fails deterministically, and what it pins down."""
+
+    config: TrialConfig
+    polluter: str | None = None  # [polluter, victim] fails, [victim] passes
+    brittle: bool = False  # the victim fails alone: it needs another test to pass
+    state_setter: str | None = None  # [state_setter, victim] passes
+    edge: str | None = None  # clock edge class of the instant, in the trial's tz
+    replays: list[Replay] = []
+
+
+def bisect(candidates: Sequence[str], keeps: Callable[[list[str]], bool]) -> str | None:
+    """The single candidate c with keeps([c]), by halving; None if neither half keeps (no
+    single test explains it: minimisation (b)). The caller knows keeps(candidates) holds."""
+    cands = list(candidates)
+    if len(cands) == 1:
+        return cands[0] if keeps(cands) else None
+    while len(cands) > 1:
+        half = len(cands) // 2
+        if keeps(cands[:half]):
+            cands = cands[:half]
+        elif keeps(cands[half:]):
+            cands = cands[half:]
+        else:
+            return None
+    return cands[0] if cands else None
+
+
+def minimise(
+    ablation: Ablation,
+    nodeid: str,
+    selection: Sequence[str],
+    project_root: Path,
+    store: Store,
+    runs: int = BISECT_REPLAYS,
+    jobs: int = 1,
+    python: str = sys.executable,
+) -> Minimal:
+    """Shrink the ablated config per necessary knob (ARCHITECTURE §Polluter bisection).
+    Seeds and tz keep their value; the clock keeps its instant and names its edge class."""
+    cfg = ablation.config
+    replays: list[Replay] = []
+
+    def check(nodeids: Sequence[str]) -> Replay:
+        replays.append(
+            replay(explicit(cfg, nodeids), nodeid, project_root, store, runs, jobs, python)
+        )
+        return replays[-1]
+
+    edge = None
+    if "clock" in ablation.necessary_knobs and cfg.clock.instant is not None:
+        edge = edge_class(cfg.clock.instant, cfg.tz or "UTC")
+    fails_alone = cfg.nodeids == [nodeid] or check([nodeid]).deterministic
+    alone = explicit(cfg, [nodeid])
+    if "order" not in ablation.necessary_knobs:
+        return Minimal(config=alone if fails_alone else cfg, edge=edge, replays=replays)
+    if fails_alone:  # brittle: collection order passes, so a state-setter runs before it there
+        before = list(selection[: list(selection).index(nodeid)])
+        setter = bisect(before, lambda c: not check([*c, nodeid]).failed_trial_ids)
+        return Minimal(config=alone, brittle=True, state_setter=setter, edge=edge, replays=replays)
+    trial = store.failing_trial(cfg.config_id, nodeid)
+    if trial is None:
+        raise ValueError(f"no stored failing trial of {cfg.config_id} for {nodeid}")
+    ran = [r.nodeid for r in trial.results]
+    polluter = bisect(ran[: ran.index(nodeid)], lambda c: check([*c, nodeid]).deterministic)
+    config = explicit(cfg, [polluter, nodeid]) if polluter else cfg
+    return Minimal(config=config, polluter=polluter, edge=edge, replays=replays)
