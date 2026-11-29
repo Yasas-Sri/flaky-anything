@@ -3,7 +3,7 @@ config, and the run order is `config.nodeids`."""
 
 import itertools
 from collections.abc import Callable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -21,7 +21,7 @@ from flaky_anything.diagnose import (
     replay,
     reset,
 )
-from flaky_anything.knobs.clock import BASELINE_INSTANT
+from flaky_anything.knobs.clock import BASELINE_INSTANT, edge_class
 from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import KNOBS, baseline_config
 from flaky_anything.runner import TrialResult
@@ -262,3 +262,28 @@ def test_month_end_seen_in_another_zone_is_a_clock_bug(
     sampled = ClockSpec(instant=datetime(2027, 1, 31, 18, 29, 59, 500_000, tzinfo=timezone.utc))
     cfg = SAMPLED.model_copy(update={"tz": "Asia/Kolkata", "clock": sampled})
     assert run(tmp_path, cfg).necessary_knobs == ["clock"]
+
+
+def utc_local(c: TrialConfig) -> datetime:
+    assert c.clock.instant is not None
+    return c.clock.instant + timedelta(milliseconds=500)  # the next instant, at the day boundary
+
+
+@pytest.mark.parametrize(
+    ("bug", "expected"),
+    [
+        (lambda c: utc_local(c).day == 1, "month_end"),  # next instant is a new month
+        (lambda c: utc_local(c).hour == 0, "midnight"),  # next instant is a new day
+        (lambda c: utc_local(c).timetuple().tm_yday == 1, "year_end"),  # only a new year
+    ],
+)
+def test_nested_clock_edges_report_the_most_general_class_that_fails(
+    bug: Fails, expected: str, fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    fake(bug)
+    year_end = ClockSpec(instant=datetime(2027, 12, 31, 23, 59, 59, 500_000, tzinfo=timezone.utc))
+    m = shrink(tmp_path, ["clock"], BASE.model_copy(update={"clock": year_end}))
+    assert m.edge == expected
+    assert m.config.clock.instant is not None
+    assert edge_class(m.config.clock.instant, "UTC") == expected
+    assert bug(m.config)  # the reported instant still triggers the bug

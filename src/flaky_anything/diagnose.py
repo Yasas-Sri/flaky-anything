@@ -13,7 +13,7 @@ from flaky_anything.config import OrderSpec, TrialConfig
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.hunt import FAILING, Budget, run_and_store
 from flaky_anything.knobs.base import Knob, replace
-from flaky_anything.knobs.clock import edge_class
+from flaky_anything.knobs.clock import edge_class, edges
 from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import KNOBS
 from flaky_anything.selection import collect
@@ -21,6 +21,13 @@ from flaky_anything.store import Store
 
 REPLAYS = 10
 BISECT_REPLAYS = 3  # R': each bisection step, so residual noise cannot steer the search
+# Day-end edges nest (every year end is a month end, every month end a midnight): try the more
+# general classes first, so a month-end bug caught on Dec 31 is reported as month end (D41).
+MORE_GENERAL = {
+    "year_end": ("midnight", "month_end"),
+    "month_end": ("midnight",),
+    "leap_day": ("midnight",),
+}
 DDMIN_CHECKS = 50  # ddmin is O(n²) steps; x BISECT_REPLAYS trials, then report order:combined
 DETERMINISTIC = 0.9  # replay fail rate at/above which the knobs explain the failure
 
@@ -220,7 +227,17 @@ def minimise(
 
     edge = None
     if "clock" in ablation.necessary_knobs and cfg.clock.instant is not None:
-        edge = edge_class(cfg.clock.instant, cfg.tz or "UTC")
+        tz = cfg.tz or "UTC"
+        edge = edge_class(cfg.clock.instant, tz)
+        for general in MORE_GENERAL.get(edge, ()):
+            same_year = [t for t in edges(tz)[general] if t.year == cfg.clock.instant.year]
+            clock = cfg.clock.model_copy(update={"instant": (same_year or edges(tz)[general])[0]})
+            candidate = replace(cfg, clock=clock)
+            rep = replay(candidate, nodeid, project_root, store, runs, jobs, python)
+            replays.append(rep)
+            if rep.deterministic:
+                cfg, edge = candidate, general
+                break
     fails_alone = cfg.nodeids == [nodeid] or check([nodeid]).deterministic
     alone = explicit(cfg, [nodeid])
     if "order" not in ablation.necessary_knobs:
