@@ -26,7 +26,7 @@ def test_installed_console_script_lists_commands() -> None:
 
 
 def test_installed_console_script_stub_exits_2() -> None:
-    proc = subprocess.run([str(SCRIPT), "fix"], capture_output=True, text=True, timeout=60)
+    proc = subprocess.run([str(SCRIPT), "report"], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 2
     assert "not implemented" in proc.stderr
 

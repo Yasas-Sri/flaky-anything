@@ -16,6 +16,8 @@ from flaky_anything import hunt as hunt_mod
 from flaky_anything import repro as repro_mod
 from flaky_anything import verify as verify_mod
 from flaky_anything.errors import FlakyAnythingError
+from flaky_anything.fix import context as fix_context
+from flaky_anything.fix.prompt import render_prompt
 from flaky_anything.knobs.registry import DEFAULT as DEFAULT_KNOBS
 from flaky_anything.selection import default_python, find_root
 
@@ -267,7 +269,41 @@ def verify_cmd(
         raise typer.Exit(1)
 
 
-for _name in ("fix", "report"):
+@app.command("fix")
+def fix_cmd(
+    nodeid: Annotated[str, typer.Argument(help="Node id of a diagnosed test.")],
+    emit_prompt: Annotated[
+        bool, typer.Option("--emit-prompt", help="Print the fix prompt for any agent.")
+    ] = False,
+    check: Annotated[int, typer.Option(help="Run the reproducer N times.")] = repro_mod.CHECKS,
+    jobs: Annotated[int, typer.Option(help="Checks to run in parallel.")] = 1,
+    python: Annotated[
+        str | None, typer.Option(help="Interpreter of the project (default: its .venv).")
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the context as JSON.")] = False,
+) -> None:
+    """Fix a diagnosed test. For now: --emit-prompt prints the prompt for your own agent."""
+    if not emit_prompt:
+        typer.echo("fix: only --emit-prompt is implemented yet", err=True)
+        raise typer.Exit(2)
+    root, node = _node(nodeid)
+    d = diagnose_mod.load_diagnosis(root, node)
+    r = None
+    if d.minimal_config is not None:
+        with Console(stderr=True).status(f"checking the reproducer {check}x ..."):
+            r = repro_mod.repro(
+                d.minimal_config,
+                d.necessary_knobs,
+                root,
+                runs=check,
+                jobs=jobs,
+                python=python or default_python(root),
+            )
+    ctx = fix_context.build_context(root, d, r)
+    typer.echo(ctx.model_dump_json(indent=2) if json_out else render_prompt(ctx))
+
+
+for _name in ("report",):
     _stub(_name)
 
 
