@@ -26,7 +26,7 @@ def test_installed_console_script_lists_commands() -> None:
 
 
 def test_installed_console_script_stub_exits_2() -> None:
-    proc = subprocess.run([str(SCRIPT), "diagnose"], capture_output=True, text=True, timeout=60)
+    proc = subprocess.run([str(SCRIPT), "fix"], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 2
     assert "not implemented" in proc.stderr
 
@@ -48,3 +48,27 @@ def test_hunt_on_the_corpus_finds_every_controlled_case_and_no_stable_test(
     controlled = {c["nodeid"] for c in gt["cases"].values() if c["category"] != "uncontrolled"}
     assert controlled <= flaky  # U1 (os.urandom) left out: not ours to decide
     assert not found & set(gt["stable"]["nodeids"])
+
+
+def test_diagnose_and_repro_match_ground_truth_for_every_controlled_case(tmp_path: Path) -> None:
+    """M5 acceptance via the installed CLI (--jobs 4 for speed; /check runs it literally)."""
+    corpus = Path(__file__).parents[1] / "corpus"
+    root = tmp_path / "project"
+    shutil.copytree(corpus / "project", root)
+
+    def cli(*args: str) -> subprocess.CompletedProcess[str]:
+        cmd = [str(SCRIPT), *args, "--jobs", "4", "--json"]
+        return subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=900)
+
+    assert cli("hunt", "--seed", "0", "--budget", "5m").returncode == 0
+    gt = tomllib.loads((corpus / "ground_truth.toml").read_text())
+    for name, case in gt["cases"].items():
+        if case["category"] == "uncontrolled":
+            continue  # its hunt failures are luck; diagnosing them is covered in integration
+        d = json.loads(cli("diagnose", case["nodeid"]).stdout)
+        got = (d["category"], set(d["necessary_knobs"]), d["polluter"], d["state_setter"])
+        want = (case["category"], set(case["necessary_knobs"]))
+        assert got == (*want, case.get("polluter"), case.get("state_setter")), name
+        proc = cli("repro", case["nodeid"], "--check", "20")
+        assert proc.returncode == 0, (name, proc.stdout, proc.stderr)
+        assert json.loads(proc.stdout)["failed"] == 20, name

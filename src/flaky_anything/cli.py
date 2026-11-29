@@ -10,7 +10,9 @@ from rich.console import Console
 from rich.table import Table
 
 from flaky_anything import __version__
+from flaky_anything import diagnose as diagnose_mod
 from flaky_anything import hunt as hunt_mod
+from flaky_anything import repro as repro_mod
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.knobs.registry import DEFAULT as DEFAULT_KNOBS
 from flaky_anything.selection import default_python, find_root
@@ -112,7 +114,110 @@ def hunt_cmd(
         render_hunt(report, Console())
 
 
-for _name in ("diagnose", "repro", "fix", "verify", "report"):
+def _node(nodeid: str) -> tuple[Path, str]:
+    root, rel = find_root([nodeid])
+    if not rel or "::" not in rel[0]:
+        raise FlakyAnythingError(
+            f"{nodeid} is not a test node id", hint="e.g. tests/test_x.py::test_y"
+        )
+    return root, rel[0]
+
+
+def render_diagnosis(d: diagnose_mod.Diagnosis, console: Console) -> None:
+    rep = d.replay
+    console.print(f"[bold]{d.nodeid}[/]  →  [bold cyan]{d.category}[/]", highlight=False)
+    console.print(
+        f"Replayed config {d.config_id}: failed {len(rep.failed_trial_ids)}/{len(rep.trial_ids)}."
+    )
+    if d.minimal_config is None:
+        console.print(
+            "[yellow]Not deterministic under our knobs:[/] the cause is outside order, seeds, "
+            "clock and time zone (e.g. os.urandom, threads, network). No reproducer."
+        )
+        return
+    for line in d.explanation:
+        console.print(f"  needs {line}", highlight=False)
+    if d.polluter:
+        console.print(f"  polluter: {d.polluter} (runs first, breaks it)", highlight=False)
+    if d.state_setter:
+        console.print(f"  fails alone; passes after: {d.state_setter}", highlight=False)
+    if d.combination:
+        console.print(f"  needs these tests together: {', '.join(d.combination)}", highlight=False)
+    if d.minimal and d.minimal.capped:
+        console.print("[yellow]  search capped: that set is small, not proven minimal[/]")
+    console.print(f"Next: flaky-anything repro {d.nodeid}", highlight=False)
+
+
+@app.command("diagnose")
+def diagnose_cmd(
+    nodeid: Annotated[str, typer.Argument(help="Node id of a test the hunt found failing.")],
+    config_id: Annotated[
+        str | None, typer.Option(help="Failing config to diagnose (default: its first).")
+    ] = None,
+    replays: Annotated[int, typer.Option(help="Replays per step.")] = diagnose_mod.REPLAYS,
+    jobs: Annotated[int, typer.Option(help="Trials to run in parallel.")] = 1,
+    python: Annotated[
+        str | None, typer.Option(help="Interpreter of the project (default: its .venv).")
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the diagnosis as JSON.")] = False,
+) -> None:
+    """Explain why a test fails: replay its failing config, ablate knobs, find the polluter."""
+    root, node = _node(nodeid)
+    with Console(stderr=True).status(f"diagnosing {node} ..."):
+        d = diagnose_mod.diagnose(
+            root,
+            node,
+            config_id=config_id,
+            replays=replays,
+            jobs=jobs,
+            python=python or default_python(root),
+        )
+    if json_out:
+        typer.echo(d.model_dump_json(indent=2))
+    else:
+        render_diagnosis(d, Console())
+
+
+@app.command("repro")
+def repro_cmd(
+    nodeid: Annotated[str, typer.Argument(help="Node id of a diagnosed test.")],
+    check: Annotated[int, typer.Option(help="Run the command N times.")] = repro_mod.CHECKS,
+    jobs: Annotated[int, typer.Option(help="Checks to run in parallel.")] = 1,
+    python: Annotated[
+        str | None, typer.Option(help="Interpreter of the project (default: its .venv).")
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
+) -> None:
+    """Print a copy-pasteable command that reproduces the failure, and how often it did."""
+    root, node = _node(nodeid)
+    d = diagnose_mod.load_diagnosis(root, node)
+    if d.minimal_config is None:
+        raise FlakyAnythingError(
+            f"{node} is {d.category}: no deterministic reproducer exists",
+            hint="the cause is outside our knobs; see `flaky-anything diagnose`",
+        )
+    with Console(stderr=True).status(f"checking the reproducer {check}x ..."):
+        r = repro_mod.repro(
+            d.minimal_config,
+            d.necessary_knobs,
+            root,
+            runs=check,
+            jobs=jobs,
+            python=python or default_python(root),
+        )
+    if json_out:
+        typer.echo(r.model_dump_json(indent=2))
+    else:
+        console = Console()
+        console.print(f"# from {root}", highlight=False)
+        console.print(r.command, highlight=False, soft_wrap=True)
+        style = "green" if r.failed == r.runs else "yellow"
+        console.print(f"[{style}]fails {r.failed}/{r.runs}[/] (run verbatim just now)")
+    if r.failed != r.runs:
+        raise typer.Exit(1)
+
+
+for _name in ("fix", "verify", "report"):
     _stub(_name)
 
 
