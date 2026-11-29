@@ -11,7 +11,7 @@ def test_version_command_prints_package_version() -> None:
     assert result.output.strip() == __version__
 
 
-@pytest.mark.parametrize("cmd", ["fix", "verify", "report"])
+@pytest.mark.parametrize("cmd", ["fix", "report"])
 def test_stub_commands_exit_2(cmd: str) -> None:
     result = CliRunner().invoke(app, [cmd])
     assert result.exit_code == 2
@@ -20,5 +20,5 @@ def test_stub_commands_exit_2(cmd: str) -> None:
 
 def test_help_lists_all_commands() -> None:
     result = CliRunner().invoke(app, ["--help"])
-    for cmd in ["hunt", "diagnose", "repro", "fix", "verify", "report", "version"]:
+    for cmd in ["hunt", "diagnose", "repro", "verify", "fix", "report", "version"]:
         assert cmd in result.output

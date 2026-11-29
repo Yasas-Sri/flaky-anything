@@ -7,12 +7,14 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.progress import Progress
 from rich.table import Table
 
 from flaky_anything import __version__
 from flaky_anything import diagnose as diagnose_mod
 from flaky_anything import hunt as hunt_mod
 from flaky_anything import repro as repro_mod
+from flaky_anything import verify as verify_mod
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.knobs.registry import DEFAULT as DEFAULT_KNOBS
 from flaky_anything.selection import default_python, find_root
@@ -217,7 +219,55 @@ def repro_cmd(
         raise typer.Exit(1)
 
 
-for _name in ("fix", "verify", "report"):
+@app.command("verify")
+def verify_cmd(
+    nodeid: Annotated[str, typer.Argument(help="Node id of a diagnosed test.")],
+    runs: Annotated[int, typer.Option(help="Perturbed trials to run.")] = verify_mod.RUNS,
+    confidence: Annotated[float, typer.Option(help="Confidence of the bound.")] = 0.95,
+    seed: Annotated[int, typer.Option(help="Seed for the perturbed configs.")] = 0,
+    jobs: Annotated[int, typer.Option(help="Trials to run in parallel.")] = 1,
+    python: Annotated[
+        str | None, typer.Option(help="Interpreter of the project (default: its .venv).")
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
+) -> None:
+    """Prove a fix: the reproducer passes, then N perturbed runs pass. Exits 1 on any failure."""
+    root, node = _node(nodeid)
+    with Progress(console=Console(stderr=True), transient=True) as bar:
+        task = bar.add_task("perturbed runs", total=runs)
+        v = verify_mod.verify(
+            root,
+            node,
+            runs=runs,
+            confidence=confidence,
+            seed=seed,
+            jobs=jobs,
+            python=python or default_python(root),
+            progress=lambda done: bar.update(task, completed=done),
+        )
+    if json_out:
+        typer.echo(v.model_dump_json(indent=2))
+    else:
+        console = Console()
+        if v.repro_failures:
+            console.print(f"[red]reproducer still fails {v.repro_failures}/{v.repro_runs}[/]")
+        elif v.failures:
+            console.print(f"[red]failed in perturbed run {v.runs}[/]")
+        else:
+            if v.repro_runs:
+                console.print(f"reproducer passes {v.repro_runs}/{v.repro_runs}")
+            assert v.bound is not None
+            console.print(
+                f"[green]0/{v.runs} failures → failure rate < {v.bound:.2%} "
+                f"({v.confidence:.0%} confidence)[/]"
+            )
+        if v.failing_config is not None:
+            console.print("failing config:", v.failing_config.canonical_json(), highlight=False)
+    if not v.passed:
+        raise typer.Exit(1)
+
+
+for _name in ("fix", "report"):
     _stub(_name)
 
 
