@@ -4,13 +4,20 @@ modules a test imports. A fixed test must kill every mutant the original killed.
 import ast
 import hashlib
 import random
-from collections.abc import Iterator
-from pathlib import Path
+import shutil
+import sys
+from collections.abc import Iterator, Mapping
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel
 
+from flaky_anything.config import TrialConfig
+from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.fix.context import imported_files
 from flaky_anything.fix.guards import is_test_file
+from flaky_anything.hunt import FAILING
+from flaky_anything.knobs.registry import baseline_config
+from flaky_anything.runner import STATE_DIR, run_trial
 
 MAX_MUTANTS = 30
 TEST_DIRS = {"tests", "test", "testing"}
@@ -111,3 +118,110 @@ def mutants(
         mid = hashlib.sha256(f"{path}:{i}:{k}:{operator}".encode()).hexdigest()[:12]
         out.append(Mutant(id=mid, path=path, line=line, operator=operator, source=source))
     return sorted(out, key=lambda m: (paths.index(m.path), m.line))
+
+
+SCRATCH = "mutation"
+MIN_TIMEOUT_S = 10.0
+
+
+class MutationReport(BaseModel):
+    mutants: int
+    killed_original: list[str]  # mutant ids
+    killed_fixed: list[str]
+
+    @property
+    def survived(self) -> list[str]:
+        """Killed by the original test but not by the fixed one: the fix weakened it."""
+        return sorted(set(self.killed_original) - set(self.killed_fixed))
+
+    @property
+    def inconclusive(self) -> bool:
+        return not self.killed_original
+
+    @property
+    def ok(self) -> bool:
+        return not self.survived
+
+
+def _passes(project: Path, nodeid: str, python: str, timeout_s: float) -> tuple[bool, float]:
+    res = run_trial(baseline_config([nodeid], timeout_s=timeout_s), project, python)
+    ok = res.status == "ok" and any(
+        r.nodeid == nodeid and r.outcome not in FAILING for r in res.results
+    )
+    return ok, res.duration
+
+
+def _write(target: Path, source: str) -> None:
+    target.write_text(source)
+    # same size + same mtime second would reuse the previous mutant's bytecode
+    shutil.rmtree(target.parent / "__pycache__", ignore_errors=True)
+
+
+def _killed(project: Path, nodeid: str, ms: list[Mutant], python: str) -> list[str]:
+    ok, duration = _passes(project, nodeid, python, TrialConfig.model_fields["timeout_s"].default)
+    if not ok:  # control: a test failing anyway kills nothing
+        return []
+    timeout_s = max(MIN_TIMEOUT_S, 10 * duration)  # a mutant that loops forever
+    out = []
+    for m in ms:
+        target = project / m.path
+        clean = target.read_text()
+        _write(target, m.source)
+        try:
+            if not _passes(project, nodeid, python, timeout_s)[0]:
+                out.append(m.id)
+        finally:
+            _write(target, clean)
+    return out
+
+
+def mutation_guard(
+    project: Path,
+    nodeid: str,
+    originals: Mapping[str, str | None],
+    seed: int = 0,
+    limit: int = MAX_MUTANTS,
+    python: str = sys.executable,
+) -> MutationReport:
+    """`project` is the patched worktree project; `originals` maps each patched test file to
+    its pre-patch content (None = new file). Both tests run under the baseline config against
+    the same mutants (of the patched production code) in scratch copies under
+    `.flaky-anything/mutation/`, removed afterwards."""
+    # ponytail: if the project is installed editable (src layout), imports may resolve to the
+    # user's tree, not the scratch copy; mutants then die nowhere -> "inconclusive", never a pass
+    project = project.resolve()
+    state = project / STATE_DIR
+    scratch = state / SCRATCH
+    shutil.rmtree(scratch, ignore_errors=True)
+    state.mkdir(exist_ok=True)
+    (state / ".gitignore").write_text("*\n")  # keep scratch out of the worktree's patch diff
+    skip = shutil.ignore_patterns(STATE_DIR, ".git", "__pycache__", ".venv")
+    fixed, original = scratch / "fixed", scratch / "original"
+    try:
+        shutil.copytree(project, fixed, ignore=skip)
+        shutil.copytree(project, original, ignore=skip)
+        for path, content in originals.items():
+            dst = (original / path).resolve()
+            if not dst.is_relative_to(original.resolve()):
+                raise FlakyAnythingError(f"patch path escapes the project: {path}")
+            if is_test_file(path) or TEST_DIRS & set(PurePosixPath(path).parts[:-1]):
+                if content is None:
+                    dst.unlink(missing_ok=True)
+                else:
+                    dst.write_text(content)
+        # both tests' imports: a fix that stops importing the unit must not dodge the mutants
+        test = nodeid.split("::")[0]
+        paths = target_modules(original, original / test) if (original / test).exists() else []
+        paths += [p for p in target_modules(fixed, fixed / test) if p not in paths]
+        ms = mutants(fixed, paths, seed, limit)
+        killed_original = _killed(original, nodeid, ms, python)
+        killed_fixed = _killed(fixed, nodeid, ms, python)
+        # a flaky victim can fail by chance: a survivor counts only if the original kills it twice
+        again = [m for m in ms if m.id in set(killed_original) - set(killed_fixed)]
+        confirmed = set(_killed(original, nodeid, again, python)) if again else set()
+        killed_original = [k for k in killed_original if k in killed_fixed or k in confirmed]
+        return MutationReport(
+            mutants=len(ms), killed_original=killed_original, killed_fixed=killed_fixed
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
