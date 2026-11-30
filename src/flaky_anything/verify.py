@@ -9,7 +9,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from flaky_anything.config import TrialConfig
-from flaky_anything.diagnose import REPLAYS, load_diagnosis, replay
+from flaky_anything.diagnose import REPLAYS, Diagnosis, load_diagnosis, replay
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.hunt import FAILING, Budget, run_and_store, sample_config
 from flaky_anything.knobs.registry import DEFAULT, baseline_config, select
@@ -47,10 +47,28 @@ def verify(
 ) -> Verification:
     """(1) the diagnosed minimal config passes `repro_runs` times; (2) `runs` trials of its
     tests with every knob sampled from `random.Random(seed)` pass. Stops at the first failure."""
+    d = load_diagnosis(project_root, nodeid)
+    return verify_diagnosis(
+        project_root, d, runs, confidence, repro_runs, seed, jobs, python, progress
+    )
+
+
+def verify_diagnosis(
+    project_root: Path,
+    d: Diagnosis,
+    runs: int = RUNS,
+    confidence: float = 0.95,
+    repro_runs: int = REPLAYS,
+    seed: int = 0,
+    jobs: int = 1,
+    python: str = sys.executable,
+    progress: Callable[[int], None] = lambda done: None,
+) -> Verification:
+    """`verify` of an in-memory diagnosis; trials run (and are stored) in `project_root`,
+    e.g. a fix worktree."""
     if runs < 1:
         raise FlakyAnythingError(f"--runs must be >= 1, got {runs}")
-    d = load_diagnosis(project_root, nodeid)
-
+    nodeid = d.nodeid
     with Store(project_root) as store:
         rep_failed = 0
         if d.minimal_config is not None:

@@ -48,7 +48,10 @@ def create_worktree(project_root: Path, fix_id: str) -> Path:
         (state / ".gitignore").write_text("*\n")
     base = _git(top, "stash", "create") or "HEAD"
     _git(top, "worktree", "add", "--detach", str(path), base)
-    return path / root.relative_to(top)
+    wt_project = path / root.relative_to(top)
+    (wt_project / STATE_DIR).mkdir(exist_ok=True)  # trials run in the worktree store there;
+    (wt_project / STATE_DIR / ".gitignore").write_text("*\n")  # keep it out of patch_diff
+    return wt_project
 
 
 def apply_patch(worktree_project: Path, patch: Patch) -> list[Path]:
