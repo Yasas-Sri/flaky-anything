@@ -5,12 +5,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from flaky_anything.cli import app
 from flaky_anything.diagnose import Diagnosis, Replay
 from flaky_anything.errors import FlakyAnythingError
-from flaky_anything.fix.loop import feedback, fix_loop
+from flaky_anything.fix.apply import worktree_path
+from flaky_anything.fix.loop import FixOutcome, feedback, fix_loop, run_fix
 from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import baseline_config
+from flaky_anything.store import Store
 
 FLAKY = """\
 STATE = {}
@@ -113,3 +117,60 @@ def test_uncontrolled_has_nothing_to_fix(repo: Path) -> None:
 
 def test_feedback_without_rejections_is_the_prompt() -> None:
     assert feedback("P", []) == "P"
+
+
+# -- M7 acceptance: the whole `fix` path with a stub backend --------------------------------
+
+
+def saved(repo: Path) -> None:
+    with Store(repo) as store:
+        store.save_diagnosis(V, diagnosis().model_dump_json())
+
+
+def head(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout
+
+
+def test_known_good_fix_is_saved_and_applied(repo: Path) -> None:
+    saved(repo)
+    before = head(repo)
+    out = run_fix(repo, V, Stub(reply(GOOD)), apply=True, runs=3)
+    assert out.ok
+    assert out.applied
+    assert out.patch_file is not None
+    assert "+    STATE.clear()" in out.patch_file.read_text()
+    assert (repo / F).read_text() == GOOD  # applied ...
+    assert head(repo) == before  # ... never committed
+    assert out.worktree is None
+    assert not worktree_path(repo, out.fix_id).exists()
+    assert FixOutcome.model_validate_json(out.patch_file.with_suffix(".json").read_text()).ok
+
+
+@pytest.mark.parametrize(
+    "weak",
+    [
+        WEAK,  # deleted assert
+        FLAKY.replace("def test_victim", "@pytest.mark.skip\ndef test_victim"),
+        FLAKY.replace("def test_victim", "@pytest.mark.flaky(reruns=3)\ndef test_victim"),
+    ],
+    ids=["deleted-assert", "skip", "retry"],
+)
+def test_weakened_fix_is_rejected_and_nothing_is_saved(repo: Path, weak: str) -> None:
+    saved(repo)
+    out = run_fix(repo, V, Stub(reply("import pytest\n" + weak)), apply=True, attempts=1)
+    assert not out.ok
+    assert out.patch_file is None
+    assert not out.applied
+    assert (repo / F).read_text() == FLAKY
+    assert not list((repo / ".flaky-anything" / "fixes").glob("*.patch"))
+
+
+def test_cli_fix_without_a_model_explains(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved(repo)
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("FLAKY_ANYTHING_MODEL", raising=False)
+    r = CliRunner().invoke(app, ["fix", V])
+    assert r.exit_code != 0
+    assert "FLAKY_ANYTHING_MODEL" in str(r.exception) + r.output

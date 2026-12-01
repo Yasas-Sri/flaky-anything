@@ -50,7 +50,7 @@ def create_worktree(project_root: Path, fix_id: str) -> Path:
     _git(top, "worktree", "add", "--detach", str(path), base)
     wt_project = path / root.relative_to(top)
     (wt_project / STATE_DIR).mkdir(exist_ok=True)  # trials run in the worktree store there;
-    (wt_project / STATE_DIR / ".gitignore").write_text("*\n")  # keep it out of patch_diff
+    (wt_project / STATE_DIR / ".gitignore").write_text("*\n")  # keep it out of git status
     return wt_project
 
 
@@ -69,12 +69,23 @@ def apply_patch(worktree_project: Path, patch: Patch) -> list[Path]:
     return written
 
 
-def patch_diff(worktree_project: Path) -> str:
-    """Unified diff of everything changed in the worktree, new files included, with paths
-    relative to the repo root (applies with `git apply` from there)."""
-    _git(worktree_project, "add", "-A")
-    out = _git(worktree_project, "diff", "--cached", "--no-color", "--no-ext-diff")
+def patch_diff(worktree_project: Path, paths: list[str]) -> str:
+    """Unified diff of `paths` (the patch's files, new ones included) in the worktree, with
+    paths relative to the repo root (applies with `git apply` from there). Only these paths:
+    trials leave __pycache__/.pytest_cache behind, which a repo may not ignore."""
+    if not paths:
+        return ""
+    _git(worktree_project, "add", "--", *paths)
+    out = _git(worktree_project, "diff", "--cached", "--no-color", "--no-ext-diff", "--", *paths)
     return out + "\n" if out else ""
+
+
+def apply_to_working_tree(project_root: Path, patch_file: Path) -> None:
+    """`git apply` a saved fix patch from the repo root: the one place the user's working tree
+    is changed (hard rule 6), only after verification. Never commits."""
+    top = repo_root(project_root)
+    _git(top, "apply", "--check", str(patch_file.resolve()))  # all or nothing
+    _git(top, "apply", str(patch_file.resolve()))
 
 
 def remove_worktree(project_root: Path, fix_id: str) -> None:

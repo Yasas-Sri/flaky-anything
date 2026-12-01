@@ -67,7 +67,10 @@ def test_patch_lands_in_the_worktree_only(repo: Path) -> None:
     assert git(repo, "status", "--porcelain") == status_before  # state dir self-ignored
     assert git(repo, "stash", "list") == ""
 
-    diff = patch_diff(wt)
+    (wt / "__pycache__").mkdir()
+    (wt / "__pycache__/x.pyc").write_bytes(b"\0")  # a trial byproduct, not in the diff
+    diff = patch_diff(wt, ["app.py", "tests/conftest.py"])
+    assert "pycache" not in diff
     assert "-X = 2\n+X = 3" in diff
     assert "+++ b/proj/tests/conftest.py" in diff
     remove_worktree(proj, "f1")
@@ -80,7 +83,7 @@ def test_recreate_starts_clean(repo: Path) -> None:
     apply_patch(wt, patch(("app.py", "X = 9\n")))
     wt = create_worktree(repo / "proj", "f1")
     assert (wt / "app.py").read_text() == "X = 1\n"
-    assert patch_diff(wt) == ""
+    assert patch_diff(wt, ["app.py"]) == ""
 
 
 def test_symlink_escape_is_refused(repo: Path, tmp_path: Path) -> None:

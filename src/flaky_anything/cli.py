@@ -17,6 +17,8 @@ from flaky_anything import repro as repro_mod
 from flaky_anything import verify as verify_mod
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.fix import context as fix_context
+from flaky_anything.fix import loop as fix_loop
+from flaky_anything.fix.backends import backend_from_env
 from flaky_anything.fix.prompt import render_prompt
 from flaky_anything.knobs.registry import DEFAULT as DEFAULT_KNOBS
 from flaky_anything.selection import default_python, find_root
@@ -275,32 +277,73 @@ def fix_cmd(
     emit_prompt: Annotated[
         bool, typer.Option("--emit-prompt", help="Print the fix prompt for any agent.")
     ] = False,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Apply the verified patch to the working tree.")
+    ] = False,
+    attempts: Annotated[int, typer.Option(help="Patches to try.")] = fix_loop.ATTEMPTS,
+    runs: Annotated[int, typer.Option(help="Perturbed verify runs.")] = fix_loop.VERIFY_RUNS,
     check: Annotated[int, typer.Option(help="Run the reproducer N times.")] = repro_mod.CHECKS,
     jobs: Annotated[int, typer.Option(help="Checks to run in parallel.")] = 1,
     python: Annotated[
         str | None, typer.Option(help="Interpreter of the project (default: its .venv).")
     ] = None,
-    json_out: Annotated[bool, typer.Option("--json", help="Print the context as JSON.")] = False,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
 ) -> None:
-    """Fix a diagnosed test. For now: --emit-prompt prints the prompt for your own agent."""
-    if not emit_prompt:
-        typer.echo("fix: only --emit-prompt is implemented yet", err=True)
-        raise typer.Exit(2)
+    """Fix a diagnosed test with the model in FLAKY_ANYTHING_MODEL (guards + verify), or
+    --emit-prompt to print the prompt for your own agent."""
     root, node = _node(nodeid)
+    py = python or default_python(root)
+    if not emit_prompt:
+        backend = backend_from_env()
+        with Console(stderr=True).status(f"fixing with {backend.name} ..."):
+            out = fix_loop.run_fix(root, node, backend, apply, attempts, runs, python=py)
+        if json_out:
+            typer.echo(out.model_dump_json(indent=2))
+        else:
+            _print_fix(out)
+        if not out.ok:
+            raise typer.Exit(1)
+        return
     d = diagnose_mod.load_diagnosis(root, node)
     r = None
     if d.minimal_config is not None:
         with Console(stderr=True).status(f"checking the reproducer {check}x ..."):
             r = repro_mod.repro(
-                d.minimal_config,
-                d.necessary_knobs,
-                root,
-                runs=check,
-                jobs=jobs,
-                python=python or default_python(root),
+                d.minimal_config, d.necessary_knobs, root, runs=check, jobs=jobs, python=py
             )
     ctx = fix_context.build_context(root, d, r)
     typer.echo(ctx.model_dump_json(indent=2) if json_out else render_prompt(ctx))
+
+
+def _print_fix(out: fix_loop.FixOutcome) -> None:
+    console = Console()
+    for a in out.attempts:
+        mark = "[red]rejected[/]" if a.rejected else "[green]accepted[/]"
+        console.print(f"attempt {a.n}: {mark}")
+        for line in a.rejected:
+            console.print(f"  - {line}", highlight=False)
+        for line in a.flags:
+            console.print(f"  [yellow]flag:[/] {line}", highlight=False)
+    last = out.attempts[-1] if out.attempts else None
+    if not out.ok or last is None:
+        console.print(f"[red]no fix after {len(out.attempts)} attempt(s)[/]")
+        if out.worktree:
+            console.print(f"last attempt left in {out.worktree}")
+        return
+    v = last.verification
+    if v is not None and v.bound is not None:
+        console.print(
+            f"[green]0/{v.runs} failures → failure rate < {v.bound:.2%} "
+            f"({v.confidence:.0%} confidence)[/]"
+        )
+    if last.patch is not None and last.patch.touches_production_code:
+        console.print("[yellow]flag:[/] the fix changes production code")
+    console.print(f"patch: {out.patch_file}")
+    console.print(
+        "applied to the working tree (not committed)"
+        if out.applied
+        else f"apply from the repo root with: git apply {out.patch_file}"
+    )
 
 
 for _name in ("report",):

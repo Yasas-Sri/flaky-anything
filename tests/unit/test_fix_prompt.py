@@ -92,9 +92,3 @@ def test_cli_emit_prompt_measures_the_repro(root: Path, monkeypatch: pytest.Monk
     assert "it failed 5/5 runs just now" in out.output
     js = CliRunner().invoke(app, ["fix", V, "--emit-prompt", "--json", "--python", "py"])
     assert json.loads(js.output)["polluter"]["nodeid"] == P
-
-
-def test_cli_fix_without_emit_prompt_is_not_implemented(root: Path) -> None:
-    out = CliRunner().invoke(app, ["fix", V])
-    assert out.exit_code == 2
-    assert "--emit-prompt" in out.output

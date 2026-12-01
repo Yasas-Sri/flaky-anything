@@ -8,17 +8,25 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from flaky_anything.diagnose import Diagnosis
+from flaky_anything.diagnose import Diagnosis, load_diagnosis
 from flaky_anything.errors import FlakyAnythingError
-from flaky_anything.fix.apply import apply_patch, create_worktree
+from flaky_anything.fix.apply import (
+    apply_patch,
+    apply_to_working_tree,
+    create_worktree,
+    patch_diff,
+    remove_worktree,
+)
 from flaky_anything.fix.backends import Backend, Patch, parse_patch
 from flaky_anything.fix.context import build_context
 from flaky_anything.fix.guards import check_patch
 from flaky_anything.fix.mutate import MAX_MUTANTS, MutationReport, mutation_guard
 from flaky_anything.fix.prompt import render_prompt
+from flaky_anything.runner import STATE_DIR
 from flaky_anything.verify import Verification, verify_diagnosis
 
 ATTEMPTS = 3
+FIXES = "fixes"
 VERIFY_RUNS = 200
 
 
@@ -36,6 +44,9 @@ class FixOutcome(BaseModel):
     fix_id: str
     worktree: Path | None  # project root inside the last worktree created
     attempts: list[Attempt]
+
+    patch_file: Path | None = None  # .flaky-anything/fixes/<fix_id>.patch, once saved
+    applied: bool = False
 
     @property
     def ok(self) -> bool:
@@ -126,3 +137,32 @@ def fix_loop(
         if not a.rejected:
             break
     return FixOutcome(nodeid=d.nodeid, fix_id=fid, worktree=wt, attempts=done)
+
+
+def run_fix(
+    root: Path,
+    nodeid: str,
+    backend: Backend,
+    apply: bool = False,
+    attempts: int = ATTEMPTS,
+    runs: int = VERIFY_RUNS,
+    mutants: int = MAX_MUTANTS,
+    python: str = sys.executable,
+) -> FixOutcome:
+    """The `fix` command: loop, then on success save `fixes/<id>.patch` (worktree diff) and
+    drop the worktree; `apply` then `git apply`s it to the working tree. The outcome is saved
+    as `fixes/<id>.json` either way (report reads it); a failed worktree is kept to inspect."""
+    out = fix_loop(root, load_diagnosis(root, nodeid), backend, attempts, runs, mutants, python)
+    fixes = root / STATE_DIR / FIXES
+    fixes.mkdir(parents=True, exist_ok=True)
+    last = out.attempts[-1].patch if out.attempts else None
+    if out.ok and out.worktree is not None and last is not None:
+        out.patch_file = fixes / f"{out.fix_id}.patch"
+        out.patch_file.write_text(patch_diff(out.worktree, [c.path for c in last.files]))
+        remove_worktree(root, out.fix_id)
+        out.worktree = None
+        if apply:
+            apply_to_working_tree(root, out.patch_file)
+            out.applied = True
+    (fixes / f"{out.fix_id}.json").write_text(out.model_dump_json(indent=2))
+    return out
