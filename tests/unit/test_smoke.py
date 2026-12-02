@@ -1,4 +1,3 @@
-import pytest
 from typer.testing import CliRunner
 
 from flaky_anything import __version__
@@ -9,13 +8,6 @@ def test_version_command_prints_package_version() -> None:
     result = CliRunner().invoke(app, ["version"])
     assert result.exit_code == 0
     assert result.output.strip() == __version__
-
-
-@pytest.mark.parametrize("cmd", ["report"])
-def test_stub_commands_exit_2(cmd: str) -> None:
-    result = CliRunner().invoke(app, [cmd])
-    assert result.exit_code == 2
-    assert "not implemented" in result.output
 
 
 def test_help_lists_all_commands() -> None:

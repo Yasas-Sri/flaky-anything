@@ -203,6 +203,11 @@ class Store:
         ).fetchone()
         return None if row is None else str(row[0])
 
+    def diagnoses(self) -> list[str]:
+        """Every stored diagnosis (JSON), by node id."""
+        rows = self.conn.execute("SELECT diagnosis_json FROM diagnoses ORDER BY nodeid")
+        return [str(r[0]) for r in rows]
+
     def signature_of(self, trial_id: str, nodeid: str) -> Signature | None:
         row = self.conn.execute(
             "SELECT s.id, s.exc_type, s.normalized_frames, s.sample_longrepr FROM outcomes o "

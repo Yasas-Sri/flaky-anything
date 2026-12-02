@@ -1,5 +1,6 @@
 """Command-line entry point. Thin: parse args, call core, render."""
 
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -13,6 +14,7 @@ from rich.table import Table
 from flaky_anything import __version__
 from flaky_anything import diagnose as diagnose_mod
 from flaky_anything import hunt as hunt_mod
+from flaky_anything import report as report_mod
 from flaky_anything import repro as repro_mod
 from flaky_anything import verify as verify_mod
 from flaky_anything.errors import FlakyAnythingError
@@ -35,15 +37,6 @@ def main() -> None:
 def version_cmd() -> None:
     """Print the installed version."""
     typer.echo(__version__)
-
-
-def _stub(name: str) -> None:
-    def cmd() -> None:
-        typer.echo(f"{name}: not implemented", err=True)
-        raise typer.Exit(2)
-
-    # ponytail: generated stubs; each gets a real function with its own args when implemented
-    app.command(name, help=f"{name.capitalize()} (not implemented yet).")(cmd)
 
 
 def _more(items: Sequence[object]) -> str:
@@ -346,8 +339,19 @@ def _print_fix(out: fix_loop.FixOutcome) -> None:
     )
 
 
-for _name in ("report",):
-    _stub(_name)
+@app.command("report")
+def report_cmd(
+    path: Annotated[Path, typer.Argument(help="Project directory.")] = Path("."),
+    fmt: Annotated[str, typer.Option("--format", help="md or json.")] = "md",
+) -> None:
+    """Every diagnosis and fix: root cause, reproducer, fix diff, verification bound, flags."""
+    if fmt not in ("md", "json"):
+        raise FlakyAnythingError(f"--format must be md or json, got {fmt!r}")
+    entries = report_mod.build_report(path.resolve())
+    if fmt == "json":
+        typer.echo(json.dumps([e.model_dump() for e in entries], indent=2))
+    else:
+        typer.echo(report_mod.render_markdown(entries), nl=False)
 
 
 def run() -> None:

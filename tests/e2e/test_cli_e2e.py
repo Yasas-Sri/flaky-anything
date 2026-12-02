@@ -25,10 +25,12 @@ def test_installed_console_script_lists_commands() -> None:
         assert cmd in out
 
 
-def test_installed_console_script_stub_exits_2() -> None:
-    proc = subprocess.run([str(SCRIPT), "report"], capture_output=True, text=True, timeout=60)
-    assert proc.returncode == 2
-    assert "not implemented" in proc.stderr
+def test_installed_console_script_reports_an_empty_project(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [str(SCRIPT), "report", str(tmp_path)], capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "0 diagnosed" in proc.stdout
 
 
 def test_hunt_on_the_corpus_finds_every_controlled_case_and_no_stable_test(
