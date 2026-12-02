@@ -1,6 +1,10 @@
 """Backends with fake transports/clients: no network, no keys."""
 
+import email.message
+import io
 import json
+import urllib.error
+import urllib.request
 from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
@@ -9,8 +13,11 @@ import pytest
 
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.fix.backends import (
+    MAX_WAIT_S,
+    RETRY_WAITS,
     AnthropicBackend,
     OpenAICompatibleBackend,
+    _urllib_post,
     backend_from_env,
     parse_patch,
 )
@@ -162,3 +169,62 @@ def test_backend_from_env_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_backend_from_env_errors(env: dict[str, str], match: str) -> None:
     with pytest.raises(FlakyAnythingError, match=match):
         backend_from_env(env)
+
+
+def _http_error(code: int, retry_after: str | None = None) -> urllib.error.HTTPError:
+    hdrs = email.message.Message()
+    if retry_after is not None:
+        hdrs["Retry-After"] = retry_after
+    return urllib.error.HTTPError("u", code, "x", hdrs, io.BytesIO(b"busy"))
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self) -> "_Resp":
+        return self
+
+    def __exit__(self, *a: object) -> None:
+        pass
+
+
+def test_overloaded_and_rate_limited_are_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    errors = [_http_error(503), _http_error(429, retry_after="7"), _http_error(503, "9999")]
+
+    def urlopen(req: object, timeout: float) -> _Resp:
+        if errors:
+            raise errors.pop(0)
+        return _Resp(b"ok")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    waits: list[float] = []
+    assert _urllib_post("http://x.invalid", {}, b"", sleep=waits.append) == b"ok"
+    assert waits == [RETRY_WAITS[0], 7.0, MAX_WAIT_S]  # default, Retry-After, capped
+
+
+def test_retries_give_up_and_other_errors_fail_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+
+    def urlopen(req: object, timeout: float) -> _Resp:
+        calls.append(1)
+        raise _http_error(503 if len(calls) < 9 else 400)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(FlakyAnythingError, match="HTTP 503"):
+        _urllib_post("http://x.invalid", {}, b"", sleep=lambda s: None)
+    assert len(calls) == len(RETRY_WAITS) + 1
+    calls[:] = [0] * 8  # next call is the 9th: HTTP 400, never retried
+    with pytest.raises(FlakyAnythingError, match="HTTP 400"):
+        _urllib_post("http://x.invalid", {}, b"", sleep=lambda s: None)
+    assert len(calls) == 9
+
+
+def test_a_stalled_reply_is_retried_once_then_explained(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+
+    def urlopen(req: object, timeout: float) -> _Resp:
+        calls.append(1)
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(FlakyAnythingError, match="no reply within"):
+        _urllib_post("http://x.invalid", {}, b"", sleep=lambda s: None)
+    assert len(calls) == 2

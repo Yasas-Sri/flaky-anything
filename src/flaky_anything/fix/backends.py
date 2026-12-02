@@ -8,6 +8,7 @@ FLAKY_ANYTHING_API_KEY override the endpoint and key (any OpenAI-compatible serv
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -25,6 +26,9 @@ MODEL_ENV, BASE_URL_ENV, API_KEY_ENV = (
 )
 MAX_TOKENS = 64_000  # full new file contents; streamed, so no HTTP timeout
 TIMEOUT_S = 600.0
+RETRY_CODES = (429, 503)
+RETRY_WAITS = (5.0, 15.0, 45.0)
+MAX_WAIT_S = 120.0
 
 # provider -> (OpenAI-compatible base URL, env var holding its key or None)
 OPENAI_COMPATIBLE: dict[str, tuple[str, str | None]] = {
@@ -77,17 +81,38 @@ def parse_patch(reply: str) -> Patch:
 Post = Callable[[str, Mapping[str, str], bytes], bytes]
 
 
-def _urllib_post(url: str, headers: Mapping[str, str], body: bytes) -> bytes:
+def _urllib_post(
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bytes:
+    """POST; HTTP 429/503 (rate limit, overloaded: common on free tiers) are retried after
+    `Retry-After` or RETRY_WAITS."""
     req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
-            data: bytes = resp.read()
-            return data
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:500]
-        raise FlakyAnythingError(f"{url}: HTTP {e.code}", hint=detail) from e
-    except urllib.error.URLError as e:
-        raise FlakyAnythingError(f"{url}: {e.reason}", hint="is the server running?") from e
+    for wait in (*RETRY_WAITS, None):
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+                data: bytes = resp.read()
+                return data
+        except urllib.error.HTTPError as e:
+            if e.code in RETRY_CODES and wait is not None:
+                after = (e.headers.get("Retry-After") or "") if e.headers else ""
+                sleep(min(float(after), MAX_WAIT_S) if after.isdigit() else wait)
+                continue
+            detail = e.read().decode(errors="replace")[:500]
+            raise FlakyAnythingError(f"{url}: HTTP {e.code}", hint=detail) from e
+        except urllib.error.URLError as e:
+            raise FlakyAnythingError(f"{url}: {e.reason}", hint="is the server running?") from e
+        except TimeoutError as e:  # the reply stalled mid-read; one more try, not 3x 10 min
+            if wait == RETRY_WAITS[0]:
+                sleep(wait)
+                continue
+            raise FlakyAnythingError(
+                f"{url}: no reply within {TIMEOUT_S:.0f}s (tried twice)",
+                hint="the model server is slow or overloaded; try again later or another model",
+            ) from e
+    raise AssertionError("unreachable: the last try raises or returns")
 
 
 class OpenAICompatibleBackend:
