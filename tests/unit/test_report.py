@@ -16,7 +16,7 @@ from flaky_anything.fix.loop import FIXES, Attempt, FixOutcome, fix_id
 from flaky_anything.fix.mutate import MutationReport
 from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import baseline_config
-from flaky_anything.report import build_report, render_markdown
+from flaky_anything.report import build_report, render_markdown, render_pr
 from flaky_anything.runner import STATE_DIR
 from flaky_anything.stats import zero_failure_upper_bound
 from flaky_anything.store import Store
@@ -94,7 +94,7 @@ def save_fix(root: Path, nodeid: str, ok: bool) -> None:
             FileChange(path="corpuslib/cache.py", new_content="x"),
             FileChange(path="tests/test_order.py", new_content="y"),
         ],
-        explanation="e",
+        explanation="Clear the cache in an autouse fixture so no test sees another's entries.",
         touches_production_code=False,  # the model under-reports; the paths decide
     )
     v = Verification(
@@ -155,3 +155,23 @@ def test_json_and_cli(root: Path) -> None:
 def test_empty_project(tmp_path: Path) -> None:
     assert build_report(tmp_path) == []
     assert render_markdown([]).startswith("# Flaky test report\n\n0 diagnosed, 0 fixed")
+
+
+PR_SNAPSHOT = Path(__file__).parent / "snapshots" / "pr.md"
+
+
+def test_pr_snapshot_and_cli(root: Path) -> None:
+    [e] = [e for e in build_report(root) if e.nodeid == V]
+    title, body = render_pr(e)
+    if os.environ.get("UPDATE_SNAPSHOTS"):
+        PR_SNAPSHOT.write_text(f"{title}\n\n{body}")
+    assert f"{title}\n\n{body}" == PR_SNAPSHOT.read_text()
+    js = CliRunner().invoke(app, ["report", str(root), "--pr", V, "--format", "json"])
+    assert json.loads(js.output) == {"title": title, "body": body}
+
+
+def test_pr_needs_a_verified_fix(root: Path) -> None:
+    for nodeid, why in ((T, "no verified fix"), ("tests/x.py::nope", "no diagnosis")):
+        r = CliRunner().invoke(app, ["report", str(root), "--pr", nodeid])
+        assert r.exit_code != 0
+        assert why in str(r.exception)

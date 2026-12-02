@@ -1,6 +1,7 @@
 """Command-line entry point. Thin: parse args, call core, render."""
 
 import json
+import shlex
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -343,11 +344,25 @@ def _print_fix(out: fix_loop.FixOutcome) -> None:
 def report_cmd(
     path: Annotated[Path, typer.Argument(help="Project directory.")] = Path("."),
     fmt: Annotated[str, typer.Option("--format", help="md or json.")] = "md",
+    pr: Annotated[
+        str | None, typer.Option("--pr", help="Print a PR title (stderr) and body for NODEID.")
+    ] = None,
 ) -> None:
     """Every diagnosis and fix: root cause, reproducer, fix diff, verification bound, flags."""
     if fmt not in ("md", "json"):
         raise FlakyAnythingError(f"--format must be md or json, got {fmt!r}")
     entries = report_mod.build_report(path.resolve())
+    if pr is not None:
+        match = [e for e in entries if e.nodeid == pr]
+        if not match:
+            raise FlakyAnythingError(f"no diagnosis of {pr}", hint="run `flaky-anything diagnose`")
+        title, body = report_mod.render_pr(match[0])
+        if fmt == "json":
+            typer.echo(json.dumps({"title": title, "body": body}, indent=2))
+        else:
+            typer.echo(f"gh pr create --title {shlex.quote(title)} --body-file -", err=True)
+            typer.echo(body, nl=False)
+        return
     if fmt == "json":
         typer.echo(json.dumps([e.model_dump() for e in entries], indent=2))
     else:

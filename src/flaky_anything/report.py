@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from flaky_anything.diagnose import Diagnosis
+from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.fix.guards import is_test_file
 from flaky_anything.fix.loop import FIXES, FixOutcome, fix_id
 from flaky_anything.repro import plain_command
@@ -23,6 +24,7 @@ class Entry(BaseModel):
     replayed: str  # "10/10": failures of the diagnosed config in its replays
     fix: Literal["none", "verified", "rejected"]
     diff: str = ""
+    explanation: str = ""  # the fix's, from the model
     runs: int = 0  # perturbed verify runs of the accepted fix
     confidence: float = 0.0
     bound: float | None = None
@@ -74,6 +76,8 @@ def entry(root: Path, d: Diagnosis) -> Entry:
         return e
     v = out.attempts[-1].verification
     e.fix, e.diff, e.flags = "verified", patch.read_text(), _flags(out)
+    last = out.attempts[-1].patch
+    e.explanation = last.explanation if last else ""
     if v is not None:
         e.runs, e.confidence, e.bound = v.runs, v.confidence, v.bound
     return e
@@ -111,3 +115,50 @@ def render_markdown(entries: list[Entry]) -> str:
         else:
             lines += ["", f"Fix: none yet; run `flaky-anything fix {e.nodeid}`."]
     return "\n".join(lines) + "\n"
+
+
+def render_pr(e: Entry) -> tuple[str, str]:
+    """PR title and body for a verified fix (body for `gh pr create --body-file -`)."""
+    if e.fix != "verified":
+        raise FlakyAnythingError(
+            f"no verified fix for {e.nodeid}", hint=f"run `flaky-anything fix {e.nodeid}` first"
+        )
+    title = f"Fix flaky test {e.nodeid.split('::')[-1]} ({e.category})"
+    lines = [
+        "## Why it was flaky",
+        "",
+        f"`{e.nodeid}` was flaky. **{e.category}**: {e.root_cause}",
+        "",
+        f"flaky-anything replayed the failing configuration: it failed {e.replayed} times.",
+    ]
+    if e.repro:
+        lines += ["", "Reproduce on the base branch:", "", "```bash", e.repro, "```"]
+    prod = [f for f in e.flags if f.startswith("production code changed")]
+    if prod:
+        lines += [
+            "",
+            f"> [!WARNING]\n> This fix changes production code ({prod[0].split(': ', 1)[1]}).",
+        ]
+        lines.append("> The flaky test may have found a real bug; review that part closely.")
+    lines += ["", "## The fix", "", e.explanation or "(no explanation given)"]
+    if e.bound is not None:
+        lines += [
+            "",
+            "## Verification",
+            "",
+            "- The reproducer now passes.",
+            f"- 0/{e.runs} failures over runs with randomised test order, seeds, clock and time"
+            f" zone → failure rate < {e.bound:.2%} ({e.confidence:.0%} confidence).",
+            "- Static guard: no assertions removed, no skips/retries added.",
+            "- Mutation guard: "
+            + (
+                "inconclusive, the original test catches none of the injected bugs."
+                if any(f.startswith("mutation guard inconclusive") for f in e.flags)
+                else "the fixed test still catches every injected bug the original caught."
+            ),
+        ]
+    rest = [f for f in e.flags if f not in prod and not f.startswith("mutation guard")]
+    if rest:
+        lines += ["", "## Flags", "", *(f"- {f}" for f in rest)]
+    lines += ["", "---", "Found, fixed and verified with flaky-anything."]
+    return title, "\n".join(lines) + "\n"
