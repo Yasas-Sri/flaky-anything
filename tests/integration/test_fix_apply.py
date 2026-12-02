@@ -75,7 +75,7 @@ def test_patch_lands_in_the_worktree_only(repo: Path) -> None:
     assert "+++ b/proj/tests/conftest.py" in diff
     remove_worktree(proj, "f1")
     assert not worktree_path(proj.resolve(), "f1").exists()
-    assert "f1" not in git(repo, "worktree", "list")
+    assert str(worktree_path(proj.resolve(), "f1")) not in git(repo, "worktree", "list")
 
 
 def test_recreate_starts_clean(repo: Path) -> None:
