@@ -55,6 +55,14 @@ category = "tz"
 necessary_knobs = ["tz"]
 trigger.tz = "Pacific/Kiritimati"
 
+[cases.T5]
+# Dogfood dateutil: fails at the *baseline* value (UTC), so ablation alone finds no knob.
+nodeid = "tests/test_time.py::test_local_display_converts_from_utc"
+category = "tz"
+necessary_knobs = ["tz"]
+trigger.tz = "UTC"
+passes_with.tz = "America/New_York"   # any non-UTC zone in knobs/tz.py ZONES
+
 [cases.S1]
 nodeid = "tests/test_seeds.py::test_sample_has_no_duplicates_bug"
 category = "seed:random"

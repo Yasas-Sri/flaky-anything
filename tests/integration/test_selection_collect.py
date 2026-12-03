@@ -26,7 +26,7 @@ def project(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def test_collects_every_corpus_test_from_testpaths(project: Path) -> None:
     gt = tomllib.loads((CORPUS / "ground_truth.toml").read_text())
     nodeids = collect(project)
-    assert len(nodeids) == len(set(nodeids)) == 19
+    assert len(nodeids) == len(set(nodeids)) == len(gt["cases"]) + len(gt["stable"]["nodeids"])
     assert {c["nodeid"] for c in gt["cases"].values()} | set(gt["stable"]["nodeids"]) <= set(
         nodeids
     )

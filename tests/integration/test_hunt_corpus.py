@@ -23,6 +23,6 @@ def test_hunt_finds_every_controlled_case_and_no_stable_test(tmp_path: Path) -> 
     controlled = {c["nodeid"] for c in GT["cases"].values() if c["category"] != "uncontrolled"}
     assert controlled <= flaky  # U1 (os.urandom) is left out: not ours to decide
     assert not (flaky | {f.nodeid for f in report.broken}) & set(GT["stable"]["nodeids"])
-    assert report.tests_selected == 19
+    assert report.tests_selected == len(GT["cases"]) + len(GT["stable"]["nodeids"])
     assert not report.budget_spent
     assert all(f.signatures and f.failing_config_ids for f in report.flaky)

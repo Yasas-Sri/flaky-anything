@@ -39,6 +39,7 @@ def test_cases_are_well_formed() -> None:
         assert c["category"] in CATEGORIES, case_id
         assert set(c["necessary_knobs"]) <= KNOBS, case_id
         assert set(c.get("trigger", {})) <= {"order", "clock", "tz"}, case_id
+        assert set(c.get("passes_with", {})) <= set(c["necessary_knobs"]) - {"order"}, case_id
         for key in ("polluter", "state_setter"):
             if key in c:
                 assert c[key] in known, case_id

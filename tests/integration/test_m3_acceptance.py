@@ -32,7 +32,10 @@ ORDER_CASES = [k for k, v in GT.items() if v["necessary_knobs"] == ["order"]]
 SEED_KNOBS: dict[str, Knob[int]] = {k.name: k for k in (HashSeedKnob(), RandomSeedKnob())}
 SEED_CASES = [k for k, v in GT.items() if v["necessary_knobs"] in ([n] for n in SEED_KNOBS)]
 CLOCK_CASES = [k for k, v in GT.items() if v["necessary_knobs"] == ["clock"]]
-TZ_CASES = [k for k, v in GT.items() if "tz" in v["necessary_knobs"]]  # T4 alone, T3 with clock
+# passes_with cases (T5) fail at baseline: test_corpus_sanity covers them
+TZ_CASES = [
+    k for k, v in GT.items() if "tz" in v["necessary_knobs"] and "passes_with" not in v
+]  # T4 alone, T3 with clock
 
 
 @pytest.fixture(scope="module")

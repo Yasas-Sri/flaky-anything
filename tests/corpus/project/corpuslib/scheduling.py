@@ -25,3 +25,8 @@ def utc_hour() -> int:
 
 def is_business_hours(at: datetime) -> bool:
     return 9 <= at.astimezone(timezone.utc).hour < 17
+
+
+def local_display(at: datetime) -> str:
+    """`at` as HH:MM on the local wall clock (for the UI)."""
+    return at.astimezone().strftime("%H:%M")

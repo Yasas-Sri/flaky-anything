@@ -23,3 +23,9 @@ def test_day_has_24_hours():
 def test_business_hours_utc_assumption():
     """T4: code treats naive local time as UTC; fails when TZ is not UTC."""
     assert scheduling.utc_hour() == datetime.now(timezone.utc).hour
+
+
+def test_local_display_converts_from_utc():
+    """T5: checks the conversion by asserting the hour changes; fails where local time is UTC."""
+    noon = datetime(2027, 6, 16, 12, 0, tzinfo=timezone.utc)
+    assert scheduling.local_display(noon) != "12:00"

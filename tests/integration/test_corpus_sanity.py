@@ -85,8 +85,10 @@ def trigger_config(case: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
 
 
 def test_baseline_whole_suite_passes() -> None:
-    u1 = [c["nodeid"] for c in GT["cases"].values() if c["category"] == "uncontrolled"]
-    deselect = [arg for nodeid in u1 for arg in ("--deselect", nodeid)]
+    # U1 is luck; a passes_with case (T5) fails *at* baseline on purpose
+    out = [c["nodeid"] for c in GT["cases"].values() if c["category"] == "uncontrolled"]
+    out += [c["nodeid"] for c in GT["cases"].values() if "passes_with" in c]
+    deselect = [arg for nodeid in out for arg in ("--deselect", nodeid)]
     results = run_many(deselect, BASELINE)
     bad = [p.stdout[-2000:] for p in results if p.returncode != 0]
     assert not bad, f"{len(bad)}/{RUNS} baseline runs failed:\n{bad[0]}"
@@ -118,3 +120,11 @@ def test_each_knob_of_a_combined_trigger_is_necessary(case_id: str, dropped: str
     results = run_many(nodeids, cfg)
     bad = [p for p in results if p.returncode != 0]
     assert not bad, f"{case_id} without {dropped}: {len(bad)}/{RUNS} failed:\n{bad[0].stdout}"
+
+
+@pytest.mark.parametrize("case_id", sorted(k for k, c in CASES.items() if "passes_with" in c))
+def test_a_case_failing_at_baseline_passes_with_its_value(case_id: str) -> None:
+    case = CASES[case_id]
+    results = run_many([case["nodeid"]], {**BASELINE, **case["passes_with"]})
+    bad = [p for p in results if p.returncode != 0]
+    assert not bad, f"{case_id}: {len(bad)}/{RUNS} failed:\n{bad[0].stdout}"
