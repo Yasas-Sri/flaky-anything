@@ -9,6 +9,7 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress
 from rich.table import Table
 
@@ -60,7 +61,7 @@ def render_hunt(report: hunt_mod.HuntReport, console: Console) -> None:
         for f in findings:
             top = f.signatures[0] if f.signatures else None
             table.add_row(
-                f.nodeid,
+                escape(f.nodeid),
                 f.verdict,
                 f"{f.failed}/{f.passed + f.failed}",
                 f"{_pct(f.failure_rate)} ({_pct(f.rate_low)}-{_pct(f.rate_high)})",
@@ -76,7 +77,7 @@ def render_hunt(report: hunt_mod.HuntReport, console: Console) -> None:
     if report.budget_spent:
         console.print("[yellow]Budget spent:[/] tests not listed may still be flaky.")
     if report.flaky:
-        console.print(f"Next: flaky-anything diagnose {report.flaky[0].nodeid}")
+        console.print(f"Next: flaky-anything diagnose {escape(report.flaky[0].nodeid)}")
 
 
 @app.command("hunt")
@@ -97,7 +98,7 @@ def hunt_cmd(
 ) -> None:
     """Find flaky tests by running them under perturbed order, seeds, clock and time zone."""
     root, rel = find_root(paths or [])
-    with Console(stderr=True).status(f"hunting in {root} ..."):
+    with Console(stderr=True).status(f"hunting in {escape(str(root))} ..."):
         report = hunt_mod.hunt(
             root,
             rel,
@@ -125,9 +126,15 @@ def _node(nodeid: str) -> tuple[Path, str]:
 
 def render_diagnosis(d: diagnose_mod.Diagnosis, console: Console) -> None:
     rep = d.replay
-    console.print(f"[bold]{d.nodeid}[/]  →  [bold cyan]{d.category}[/]", highlight=False)
+    console.print(f"[bold]{escape(d.nodeid)}[/]  →  [bold cyan]{d.category}[/]", highlight=False)
+    narrowed = (
+        f" (a subset of {d.config_id}: the victim alone or with its file)"
+        if rep.config_id != d.config_id
+        else ""
+    )
     console.print(
-        f"Replayed config {d.config_id}: failed {len(rep.failed_trial_ids)}/{len(rep.trial_ids)}."
+        f"Replayed config {rep.config_id}{narrowed}: "
+        f"failed {len(rep.failed_trial_ids)}/{len(rep.trial_ids)}."
     )
     if d.minimal_config is None:
         console.print(
@@ -136,16 +143,18 @@ def render_diagnosis(d: diagnose_mod.Diagnosis, console: Console) -> None:
         )
         return
     for line in d.explanation:
-        console.print(f"  needs {line}", highlight=False)
+        console.print(f"  needs {escape(line)}", highlight=False)
     if d.polluter:
-        console.print(f"  polluter: {d.polluter} (runs first, breaks it)", highlight=False)
+        console.print(f"  polluter: {escape(d.polluter)} (runs first, breaks it)", highlight=False)
     if d.state_setter:
-        console.print(f"  fails alone; passes after: {d.state_setter}", highlight=False)
+        console.print(f"  fails alone; passes after: {escape(d.state_setter)}", highlight=False)
     if d.combination:
-        console.print(f"  needs these tests together: {', '.join(d.combination)}", highlight=False)
+        console.print(
+            f"  needs these tests together: {escape(', '.join(d.combination))}", highlight=False
+        )
     if d.minimal and d.minimal.capped:
         console.print("[yellow]  search capped: that set is small, not proven minimal[/]")
-    console.print(f"Next: flaky-anything repro {d.nodeid}", highlight=False)
+    console.print(f"Next: flaky-anything repro {escape(d.nodeid)}", highlight=False)
 
 
 @app.command("diagnose")
@@ -163,7 +172,7 @@ def diagnose_cmd(
 ) -> None:
     """Explain why a test fails: replay its failing config, ablate knobs, find the polluter."""
     root, node = _node(nodeid)
-    with Console(stderr=True).status(f"diagnosing {node} ..."):
+    with Console(stderr=True).status(f"diagnosing {escape(node)} ..."):
         d = diagnose_mod.diagnose(
             root,
             node,
@@ -210,8 +219,8 @@ def repro_cmd(
         typer.echo(r.model_dump_json(indent=2))
     else:
         console = Console()
-        console.print(f"# from {root}", highlight=False)
-        console.print(r.command, highlight=False, soft_wrap=True)
+        console.print(f"# from {escape(str(root))}", highlight=False)
+        console.print(escape(r.command), highlight=False, soft_wrap=True)
         style = "green" if r.failed == r.runs else "yellow"
         console.print(f"[{style}]fails {r.failed}/{r.runs}[/] (run verbatim just now)")
     if r.failed != r.runs:
@@ -261,7 +270,9 @@ def verify_cmd(
                 f"({v.confidence:.0%} confidence)[/]"
             )
         if v.failing_config is not None:
-            console.print("failing config:", v.failing_config.canonical_json(), highlight=False)
+            console.print(
+                "failing config:", escape(v.failing_config.canonical_json()), highlight=False
+            )
     if not v.passed:
         raise typer.Exit(1)
 
@@ -316,14 +327,14 @@ def _print_fix(out: fix_loop.FixOutcome) -> None:
         mark = "[red]rejected[/]" if a.rejected else "[green]accepted[/]"
         console.print(f"attempt {a.n}: {mark}")
         for line in a.rejected:
-            console.print(f"  - {line}", highlight=False)
+            console.print(f"  - {escape(line)}", highlight=False)
         for line in a.flags:
-            console.print(f"  [yellow]flag:[/] {line}", highlight=False)
+            console.print(f"  [yellow]flag:[/] {escape(line)}", highlight=False)
     last = out.attempts[-1] if out.attempts else None
     if not out.ok or last is None:
         console.print(f"[red]no fix after {len(out.attempts)} attempt(s)[/]")
         if out.worktree:
-            console.print(f"last attempt left in {out.worktree}")
+            console.print(f"last attempt left in {escape(str(out.worktree))}")
         return
     v = last.verification
     if v is not None and v.bound is not None:
@@ -333,11 +344,11 @@ def _print_fix(out: fix_loop.FixOutcome) -> None:
         )
     if last.patch is not None and last.patch.touches_production_code:
         console.print("[yellow]flag:[/] the fix changes production code")
-    console.print(f"patch: {out.patch_file}")
+    console.print(f"patch: {escape(str(out.patch_file))}")
     console.print(
         "applied to the working tree (not committed)"
         if out.applied
-        else f"apply from the repo root with: git apply {out.patch_file}"
+        else f"apply from the repo root with: git apply {escape(str(out.patch_file))}"
     )
 
 
@@ -376,7 +387,7 @@ def run() -> None:
         app()
     except FlakyAnythingError as e:
         err = Console(stderr=True)
-        err.print(f"[bold red]error:[/] {e.message}", highlight=False)
+        err.print(f"[bold red]error:[/] {escape(e.message)}", highlight=False)
         if e.hint:
-            err.print(f"[yellow]hint:[/] {e.hint}", highlight=False)
+            err.print(f"[yellow]hint:[/] {escape(e.hint)}", highlight=False)
         sys.exit(1)

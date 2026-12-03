@@ -116,3 +116,21 @@ def test_repro_refuses_uncontrolled_and_bad_node_ids(
         RUN.invoke(app, ["repro", V], catch_exceptions=False)
     with pytest.raises(FlakyAnythingError, match="not a test node id"):
         RUN.invoke(app, ["diagnose", "tests"], catch_exceptions=False)
+
+
+def test_bracketed_node_ids_are_printed_verbatim(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dogfood click: rich read `[test1- less]` as markup and dropped it from the command."""
+    v = "tests/t.py::test_pager[test1- less]"
+    fake_diagnose(monkeypatch, DIAG.model_copy(update={"nodeid": v, "polluter": f"{P}[x]"}))
+    cmd = f"PYTHONHASHSEED=0 pytest -p no:randomly '{v}'"
+    monkeypatch.setattr(
+        repro_mod,
+        "repro",
+        lambda config, *a, **kw: Repro(command=cmd, plain=True, config=config, runs=20, failed=20),
+    )
+    out = RUN.invoke(app, ["diagnose", v], env=ENV).output
+    assert v in out
+    assert f"{P}[x]" in out
+    assert cmd in RUN.invoke(app, ["repro", v], env=ENV).output
