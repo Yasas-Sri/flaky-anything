@@ -56,7 +56,8 @@ def render_hunt(report: hunt_mod.HuntReport, console: Console) -> None:
     else:
         table = Table(title="Flaky tests", title_justify="left")
         columns = ("test", "verdict", "failed", "fail rate (95% CI)", "signature", "failing config")
-        for col in columns:
+        table.add_column(columns[0], overflow="fold")  # node ids are copied: never "…"
+        for col in columns[1:]:
             table.add_column(col)
         for f in findings:
             top = f.signatures[0] if f.signatures else None

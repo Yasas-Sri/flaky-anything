@@ -105,3 +105,11 @@ def test_options_reach_the_hunt(calls: list[dict[str, Any]], tmp_path: Path) -> 
     )
     assert (call["budget"].max_trials, call["budget"].seconds) == (30, 120.0)
     assert call["junit"] == [Path("a.xml"), Path("b.xml")]
+
+
+def test_narrow_terminal_folds_node_ids_instead_of_cutting_them(
+    calls: list[dict[str, Any]],
+) -> None:
+    out = CliRunner().invoke(app, ["hunt"], env={"COLUMNS": "60"}).output
+    flat = "".join(line.split("│")[1] for line in out.splitlines() if line.startswith("│"))
+    assert "tests/test_x.py::test_flaky" in flat.replace(" ", "")
