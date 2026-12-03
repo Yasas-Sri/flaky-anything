@@ -274,6 +274,8 @@ class HuntReport(BaseModel):
     budget_spent: bool  # stopped by --budget/--max-trials: unconfirmed tests may be flaky
     flaky: list[TestFinding]
     broken: list[TestFinding]
+    never_ran: list[str] = []  # selected but no outcome in any trial: nothing was learned
+    trial_errors: int = 0  # trials that crashed or ended in a usage/collection error
 
 
 def finding(nodeid: str, t: Tally, results: Mapping[str, TrialResult], store: Store) -> TestFinding:
@@ -345,4 +347,6 @@ def hunt(
         budget_spent=budget.hit,
         flaky=[f for f in found if f.verdict == "flaky"],
         broken=[f for f in found if f.verdict == "broken"],
+        never_ran=[n for n in nodeids if n not in seen],
+        trial_errors=sum(r.status == "error" for r in results),
     )

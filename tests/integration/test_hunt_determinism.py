@@ -21,3 +21,18 @@ def test_same_seed_gives_the_same_report_at_any_jobs(tmp_path: Path) -> None:
     assert reports[0] == reports[1]
     assert reports[0].trials == 40  # the budget bound
     assert reports[0].flaky  # and it found things
+
+
+def test_tests_that_never_ran_are_reported(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("")
+    (tmp_path / "test_x.py").write_text(
+        "import os, pytest\n"
+        "def test_ok(): pass\n"
+        "@pytest.mark.parametrize('pid', [os.getpid()])\n"
+        "def test_unstable(pid): pass\n"
+    )
+    report = hunt(tmp_path, seed=0, budget=Budget(max_trials=3))
+    assert report.trial_errors == 0
+    assert report.flaky == report.broken == []
+    [gone] = report.never_ran
+    assert gone.startswith("test_x.py::test_unstable[")

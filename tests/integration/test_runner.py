@@ -148,3 +148,26 @@ def test_parallel_trials_of_the_same_config_do_not_collide(project: Path) -> Non
 def test_run_trials_rejects_zero_jobs(project: Path) -> None:
     with pytest.raises(FlakyAnythingError):
         run_trials([], project, jobs=0)
+
+
+PARAMS = """
+import os, pytest
+@pytest.mark.parametrize("x", ["a", "b", "c"])
+def test_p(x): assert x != "c"
+@pytest.mark.parametrize("pid", [os.getpid()])  # a new id in every process
+def test_unstable(pid): pass
+"""
+
+
+def test_a_vanished_param_id_does_not_abort_the_trial(tmp_path: Path) -> None:
+    """Dogfood marshmallow: a param id built from datetime.now() changed between selection and
+    trial, pytest aborted with 'not found' and every trial of the whole selection errored."""
+    (tmp_path / "test_params.py").write_text(PARAMS)
+    t = "test_params.py::test_"
+    cfg = TrialConfig(nodeids=[f"{t}p[c]", f"{t}unstable[1]", f"{t}p[a]"])
+    res = run_trial(cfg, tmp_path)
+    assert res.status == "ok", res.stderr_tail
+    assert [(r.nodeid, r.outcome) for r in res.results] == [
+        (f"{t}p[c]", "failed"),  # only the listed params, in the listed order
+        (f"{t}p[a]", "passed"),
+    ]

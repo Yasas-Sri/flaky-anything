@@ -74,6 +74,17 @@ def render_hunt(report: hunt_mod.HuntReport, console: Console) -> None:
         f"{report.trials} trials, {report.tests_selected} tests, seed {report.seed}, "
         f"knobs {','.join(report.knobs)}."
     )
+    if report.trial_errors:
+        console.print(
+            f"[yellow]{report.trial_errors} trial(s) errored[/] (see the store's stderr_tail)."
+        )
+    if report.never_ran:
+        console.print(
+            f"[yellow]{len(report.never_ran)} selected test(s) never ran[/], so nothing is known "
+            f"about them, e.g. {escape(report.never_ran[0])} (a node id that changes between "
+            "collections?)",
+            highlight=False,
+        )
     if report.budget_spent:
         console.print("[yellow]Budget spent:[/] tests not listed may still be flaky.")
     if report.flaky:

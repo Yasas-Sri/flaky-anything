@@ -65,6 +65,17 @@ def _kill_group(proc: "subprocess.Popen[str]") -> None:
         proc.kill()  # ponytail: Windows kills only the root; use a job object if that bites
 
 
+def pytest_args(nodeids: Sequence[str]) -> list[str]:
+    """Node ids without their `[param]`, deduplicated: pytest aborts the whole session on one id
+    it cannot find, and a param id can change between collections (marshmallow builds one from
+    datetime.now()). The trial plugin deselects the params the config did not list."""
+    out: dict[str, None] = {}
+    for n in nodeids:
+        cut = n.find("[", n.find("::"))
+        out[n[:cut] if "::" in n and cut > 0 else n] = None
+    return list(out)
+
+
 def run_trial(config: TrialConfig, project_root: Path, python: str = sys.executable) -> TrialResult:
     state = project_root / STATE_DIR
     (state / "trials").mkdir(parents=True, exist_ok=True)
@@ -80,7 +91,7 @@ def run_trial(config: TrialConfig, project_root: Path, python: str = sys.executa
     started_at = datetime.now(timezone.utc)
     t0 = time.monotonic()
     proc = subprocess.Popen(
-        [python, "-m", "pytest", *PYTEST_ARGS, *config.nodeids],
+        [python, "-m", "pytest", *PYTEST_ARGS, *pytest_args(config.nodeids)],
         cwd=project_root,
         env=build_env(config, trial_path, result_path),
         stdout=subprocess.PIPE,

@@ -90,6 +90,26 @@ def _position(item_nodeid: str, index: dict[str, int]) -> int:
     return min(hits, default=len(index))
 
 
+class _Select:
+    """Runs before any project hook. The runner passes ids without [param]
+    (runner.pytest_args), so: drop the params the config did not list, then put items in the
+    order exact-id args would have given (arg order, collection order within a prefix arg)."""
+
+    def __init__(self, cfg: TrialConfig) -> None:
+        self.index = {n: i for i, n in enumerate(cfg.nodeids)}
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_collection_modifyitems(
+        self, config: pytest.Config, items: list[pytest.Item]
+    ) -> None:
+        pos = {id(it): _position(it.nodeid, self.index) for it in items}
+        drop = [it for it in items if pos[id(it)] == len(self.index)]
+        if drop:
+            items[:] = [it for it in items if pos[id(it)] < len(self.index)]
+            config.hook.pytest_deselected(items=drop)
+        items.sort(key=lambda it: pos[id(it)])
+
+
 class _Trial:
     def __init__(self, cfg: TrialConfig) -> None:
         self.cfg = cfg
@@ -97,9 +117,9 @@ class _Trial:
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
+        index = {n: i for i, n in enumerate(self.cfg.nodeids)}
         order = self.cfg.order
         if order.mode == "explicit":
-            index = {n: i for i, n in enumerate(self.cfg.nodeids)}
             items.sort(key=lambda it: _position(it.nodeid, index))  # stable within one arg
         elif order.mode == "shuffle":
             random.Random(order.seed).shuffle(items)
@@ -172,4 +192,5 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError(f"flaky-anything trial plugin loaded but ${TRIAL_ENV} is not set")
     cfg = TrialConfig.model_validate_json(Path(path).read_text())
     _check_env(cfg)
+    config.pluginmanager.register(_Select(cfg), "flaky_anything_select")
     config.pluginmanager.register(_Trial(cfg), "flaky_anything_trial")
