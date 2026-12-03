@@ -5,7 +5,7 @@ description = "Your flaky test isn't random. Find why it fails, get a determinis
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
-authors = [{ name = "Yasas", email = "you@example.com" }]
+authors = [{ name = "Yasas" }]
 keywords = ["pytest", "flaky tests", "testing", "ci", "agents", "debugging"]
 classifiers = [
   "Development Status :: 3 - Alpha",

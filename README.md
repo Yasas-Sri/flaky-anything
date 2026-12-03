@@ -5,7 +5,7 @@
 flaky-anything turns a test that fails "sometimes" into a command that fails **every time**,
 tells you the hidden input that causes it, and hands you a fix that's verified not to weaken the test.
 
-<!-- GIF: test fails 1/50 → `flaky-anything diagnose` → "fails 50/50 with this command" → fix → 0/500, rate < 0.6% (95%) -->
+![hunt → diagnose → repro (fails 20/20) → fix → verify (0/500, rate < 0.60% at 95%): a real session on the bundled corpus, waits shortened to 1s](https://raw.githubusercontent.com/Yasas-Sri/flaky-anything/main/assets/demo.gif)
 
 ```console
 $ flaky-anything diagnose tests/test_order.py::test_lookup_empty_cache
