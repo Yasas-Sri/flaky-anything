@@ -1,6 +1,6 @@
 [project]
 name = "flaky-anything"
-version = "0.0.1"
+version = "0.1.0"
 description = "Your flaky test isn't random. Find why it fails, get a deterministic repro, and a verified fix."
 readme = "README.md"
 license = { text = "MIT" }
