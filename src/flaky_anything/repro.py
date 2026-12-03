@@ -19,7 +19,6 @@ from flaky_anything.runner import SCRUBBED_ENV, STATE_DIR
 from flaky_anything.trial_plugin import TRIAL_ENV
 
 CHECKS = 20
-PYTEST_FAILED = 1  # pytest's exit code when tests ran and some failed
 
 
 class Repro(BaseModel):
@@ -27,7 +26,7 @@ class Repro(BaseModel):
     plain: bool  # no flaky-anything needed to run it
     config: TrialConfig
     runs: int
-    failed: int  # runs whose exit code was PYTEST_FAILED (measured, hard rule 4)
+    failed: int  # runs in which the victim failed (measured, hard rule 4)
 
 
 def _split(parts: list[str]) -> tuple[list[str], list[str]]:
@@ -65,16 +64,31 @@ def plugin_command(config: TrialConfig, project_root: Path) -> str:
     return shlex.join([*env, "pytest", *args, *config.nodeids])
 
 
+def victim_failed(output: str, victim: str) -> bool:
+    """Did pytest report `victim` as failed or errored? Its short summary lines read
+    `FAILED <nodeid>` / `ERROR <nodeid>`, optionally followed by ` - <message>`."""
+    return any(
+        line.startswith((f"FAILED {victim}", f"ERROR {victim}"))
+        and line.split(victim, 1)[1][:3] in ("", " - ")
+        for line in output.splitlines()
+    )
+
+
 def check(
     command: str,
     project_root: Path,
+    victim: str,
     runs: int = CHECKS,
     timeout_s: float = 120,
     jobs: int = 1,
     python: str = sys.executable,
 ) -> int:
-    """Run `command` verbatim in a shell `runs` times; how many runs failed. `pytest` resolves
-    to `python`'s environment; env that would alter the run unrecorded is scrubbed (D38)."""
+    """Run `command` verbatim in a shell `runs` times; in how many `victim` failed. `pytest`
+    resolves to `python`'s environment; env that would alter the run unrecorded is scrubbed (D38).
+
+    Judged by the victim's own outcome, not the exit code: a project's `--cov-fail-under` (or
+    any plugin) can exit 1 with every test passing. `-rfE` (reporting only) is appended so the
+    short summary names failures even if addopts change `-r`."""
     if runs < 1:
         raise FlakyAnythingError(f"--check must be >= 1, got {runs}")
     env = {k: v for k, v in os.environ.items() if k not in SCRUBBED_ENV}
@@ -82,13 +96,14 @@ def check(
 
     def once(_: int) -> bool:
         proc = subprocess.run(
-            ["bash", "-c", command],
+            ["bash", "-c", f"{command} -rfE"],
             cwd=project_root,
             env=env,
             capture_output=True,
+            text=True,
             timeout=timeout_s,
         )
-        return proc.returncode == PYTEST_FAILED
+        return victim_failed(proc.stdout + proc.stderr, victim)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         return sum(pool.map(once, range(runs)))
@@ -98,6 +113,7 @@ def repro(
     config: TrialConfig,
     necessary: Sequence[str],
     project_root: Path,
+    victim: str,
     runs: int = CHECKS,
     jobs: int = 1,
     python: str = sys.executable,
@@ -106,9 +122,9 @@ def repro(
     rate of the command we print."""
     plain = plain_command(config, necessary)
     if plain is not None:
-        failed = check(plain, project_root, runs, config.timeout_s, jobs, python)
+        failed = check(plain, project_root, victim, runs, config.timeout_s, jobs, python)
         if failed == runs:
             return Repro(command=plain, plain=True, config=config, runs=runs, failed=failed)
     command = plugin_command(config, project_root)
-    failed = check(command, project_root, runs, config.timeout_s, jobs, python)
+    failed = check(command, project_root, victim, runs, config.timeout_s, jobs, python)
     return Repro(command=command, plain=False, config=config, runs=runs, failed=failed)

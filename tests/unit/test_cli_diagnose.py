@@ -92,7 +92,7 @@ def test_repro_prints_command_and_measured_rate(
     fake_diagnose(monkeypatch, DIAG)
     calls: list[Any] = []
 
-    def repro(config: Any, necessary: Any, root: Path, **kw: Any) -> Repro:
+    def repro(config: Any, necessary: Any, root: Path, victim: str, **kw: Any) -> Repro:
         calls.append((config, necessary, kw["runs"]))
         failed = kw["runs"] if kw["runs"] == 20 else kw["runs"] - 1
         return Repro(command="pytest x", plain=True, config=config, runs=kw["runs"], failed=failed)

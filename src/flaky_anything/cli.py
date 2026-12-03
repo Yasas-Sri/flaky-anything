@@ -201,6 +201,7 @@ def repro_cmd(
             d.minimal_config,
             d.necessary_knobs,
             root,
+            node,
             runs=check,
             jobs=jobs,
             python=python or default_python(root),
@@ -303,7 +304,7 @@ def fix_cmd(
     if d.minimal_config is not None:
         with Console(stderr=True).status(f"checking the reproducer {check}x ..."):
             r = repro_mod.repro(
-                d.minimal_config, d.necessary_knobs, root, runs=check, jobs=jobs, python=py
+                d.minimal_config, d.necessary_knobs, root, node, runs=check, jobs=jobs, python=py
             )
     ctx = fix_context.build_context(root, d, r)
     typer.echo(ctx.model_dump_json(indent=2) if json_out else render_prompt(ctx))
