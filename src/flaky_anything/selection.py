@@ -11,7 +11,16 @@ from typing import NamedTuple
 from flaky_anything.errors import FlakyAnythingError
 from flaky_anything.runner import SCRUBBED_ENV, STDERR_TAIL
 
-COLLECT_ARGS = ["--collect-only", "-q", "-p", "no:randomly", "-p", "no:cacheprovider"]
+# --verbosity sets the level outright: a project `addopts = -v` would undo a plain -q and print
+# a tree instead of node ids
+COLLECT_ARGS = [
+    "--collect-only",
+    "--verbosity=-1",
+    "-p",
+    "no:randomly",
+    "-p",
+    "no:cacheprovider",
+]
 
 
 def collect(
@@ -42,7 +51,13 @@ def collect(
             hint="fix the collection errors, or pass only paths that collect cleanly",
         )
     lines = proc.stdout.split("\n\n", 1)[0].splitlines()  # node ids end at the first blank line
-    return [line for line in lines if "::" in line]
+    ids = [line for line in lines if "::" in line]
+    if not ids:
+        raise FlakyAnythingError(
+            f"could not read the collected node ids from pytest's output:\n{output[:STDERR_TAIL]}",
+            hint="a plugin or addopts may change --collect-only output; please report this",
+        )
+    return ids
 
 
 class History(NamedTuple):

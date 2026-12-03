@@ -73,3 +73,10 @@ def test_real_pytest_junit_maps_back_to_node_ids(tmp_path: Path) -> None:
         "pkg/test_m.py::TestC::test_p[a::b/c]": History(passed=1, failed=0),
         "pkg/test_m.py::test_f": History(passed=1, failed=0),
     }
+
+
+def test_project_addopts_verbose_does_not_hide_node_ids(tmp_path: Path) -> None:
+    """Regression (dogfood arrow): `addopts = -v` turned -q into a tree with no node ids."""
+    (tmp_path / "tox.ini").write_text("[pytest]\naddopts = -vv\n")
+    (tmp_path / "test_a.py").write_text("def test_a(): pass\n\ndef test_b(): pass\n")
+    assert collect(tmp_path) == ["test_a.py::test_a", "test_a.py::test_b"]
