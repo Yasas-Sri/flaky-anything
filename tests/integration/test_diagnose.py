@@ -21,6 +21,9 @@ from pathlib import Path
 def test_tz():
     assert datetime(2027, 6, 16).astimezone().utcoffset() == timedelta(0)
 
+def test_not_utc():
+    assert datetime(2027, 6, 16).astimezone().utcoffset() != timedelta(0)
+
 def test_alternating():
     counter = Path(__file__).with_name("counter")
     n = int(counter.read_text()) if counter.exists() else 0
@@ -28,6 +31,7 @@ def test_alternating():
     assert n % 2 == 0
 """
 TZ, ALT = "test_p.py::test_tz", "test_p.py::test_alternating"
+NOT_UTC = "test_p.py::test_not_utc"
 
 
 @pytest.fixture
@@ -139,3 +143,90 @@ def test_diagnose_needs_a_stored_failure(project: Path) -> None:
         diagnose(project, TZ)
     with pytest.raises(FlakyAnythingError, match="no diagnosis"):
         load_diagnosis(project, TZ)
+
+
+def test_failure_at_the_baseline_tz_is_a_tz_bug(project: Path) -> None:
+    """Regression (dogfood dateutil): the test fails only under UTC, our tz baseline. Ablation
+    alone found no necessary knob and called it uncontrolled."""
+    failing = baseline_config([NOT_UTC])
+    passing = failing.model_copy(update={"tz": "Asia/Kolkata", "hash_seed": 7})
+    with Store(project) as store:  # what a hunt leaves behind: one failing, one passing trial
+        assert replay(failing, NOT_UTC, project, store, runs=1).failed_trial_ids
+        assert not replay(passing, NOT_UTC, project, store, runs=1).failed_trial_ids
+    d = diagnose(project, NOT_UTC, replays=2, bisect_replays=2, jobs=2)
+    assert (d.category, d.necessary_knobs) == ("tz", ["tz"])
+    assert d.explanation == ["tz: UTC (passes with tz: Asia/Kolkata)"]
+    assert d.minimal_config is not None
+    assert d.minimal_config.tz == "UTC"
+
+
+# -- narrowing to the victim's file (dogfood: arrow/dateutil diagnose took 10-27 min) --------
+
+SHARED = "STATE = {}\n"
+FILE_A = 'import shared\ndef test_set(): shared.STATE["ready"] = True\n'
+FILE_V = """
+import shared
+def test_victim_local(): assert "local" not in shared.STATE
+def test_victim_cross(): assert "dirty" not in shared.STATE
+def test_brittle(): assert shared.STATE.get("ready")
+def test_local_polluter(): shared.STATE["local"] = True
+"""
+FILE_Z = 'import shared\ndef test_dirty(): shared.STATE["dirty"] = True\n'
+SET, DIRTY = "test_a.py::test_set", "test_z.py::test_dirty"
+V_LOCAL, V_CROSS, BRITTLE, LOCAL = (
+    f"test_v.py::test_{n}" for n in ("victim_local", "victim_cross", "brittle", "local_polluter")
+)
+# Collection order, where every test passes: polluters after their victims, setter before.
+ALL = [SET, V_LOCAL, V_CROSS, BRITTLE, LOCAL, DIRTY]
+
+
+@pytest.fixture
+def two_files(tmp_path: Path) -> Path:
+    (tmp_path / "shared.py").write_text(SHARED)
+    (tmp_path / "test_a.py").write_text(FILE_A)
+    (tmp_path / "test_v.py").write_text(FILE_V)
+    (tmp_path / "test_z.py").write_text(FILE_Z)
+    return tmp_path
+
+
+def hunted(root: Path, order: list[str], victim: str) -> str:
+    """A stored failing run of `victim` in `order`, as a hunt leaves it; its config id."""
+    cfg = explicit(baseline_config(ALL), order)
+    with Store(root) as store:
+        assert replay(cfg, victim, root, store, runs=1).failed_trial_ids
+    return cfg.config_id
+
+
+def test_same_file_polluter_is_diagnosed_on_the_file_alone(two_files: Path) -> None:
+    order = [DIRTY, LOCAL, V_LOCAL, SET, V_CROSS, BRITTLE]
+    hunted(two_files, order, V_LOCAL)
+    d = diagnose(two_files, V_LOCAL, replays=2, bisect_replays=2, jobs=2)
+    assert (d.category, d.polluter) == ("order:victim", LOCAL)
+    narrowed = explicit(baseline_config(ALL), [LOCAL, V_LOCAL])
+    assert d.replay.config_id == narrowed.config_id  # never replayed test_a.py
+
+
+def test_polluter_in_another_file_falls_back_to_the_whole_run(two_files: Path) -> None:
+    order = [DIRTY, V_CROSS, SET, LOCAL, V_LOCAL, BRITTLE]
+    failing = hunted(two_files, order, V_CROSS)
+    d = diagnose(two_files, V_CROSS, replays=2, bisect_replays=2, jobs=2)
+    assert (d.category, d.polluter) == ("order:victim", DIRTY)
+    assert d.replay.config_id == failing
+
+
+def test_setter_in_another_file_falls_back_to_the_whole_run(two_files: Path) -> None:
+    order = [LOCAL, BRITTLE, DIRTY, SET, V_LOCAL, V_CROSS]  # setter ran after: fails
+    failing = hunted(two_files, order, BRITTLE)
+    d = diagnose(two_files, BRITTLE, replays=2, bisect_replays=2, jobs=2)
+    assert (d.category, d.state_setter) == ("order:brittle", SET)
+    assert d.replay.config_id == failing
+
+
+def test_non_order_bug_is_diagnosed_on_the_victim_alone(project: Path) -> None:
+    failing = baseline_config([NOT_UTC, TZ]).model_copy(update={"tz": "Asia/Kolkata"})
+    with Store(project) as store:
+        assert replay(failing, TZ, project, store, runs=1).failed_trial_ids
+    d = diagnose(project, TZ, replays=2, bisect_replays=2, jobs=2)
+    assert (d.category, d.necessary_knobs) == ("tz", ["tz"])
+    assert d.replay.config_id == explicit(failing, [TZ]).config_id  # never ran NOT_UTC
+    assert d.config_id == failing.config_id

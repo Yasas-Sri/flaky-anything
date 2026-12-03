@@ -180,6 +180,15 @@ class Store:
         ).fetchall()
         return list(dict.fromkeys(r[0] for r in rows))
 
+    def passing_config_ids(self, nodeid: str) -> list[str]:
+        """Config ids of trials in which `nodeid` passed, oldest first, without repeats."""
+        rows = self.conn.execute(
+            "SELECT t.config_id FROM outcomes o JOIN trials t ON t.trial_id = o.trial_id "
+            "WHERE o.nodeid = ? AND o.outcome = 'passed' ORDER BY t.rowid",
+            (nodeid,),
+        ).fetchall()
+        return list(dict.fromkeys(r[0] for r in rows))
+
     def failing_trial(self, config_id: str, nodeid: str) -> TrialResult | None:
         """Oldest trial of `config_id` in which `nodeid` failed (results are in run order)."""
         row = self.conn.execute(

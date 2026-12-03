@@ -17,6 +17,7 @@ from flaky_anything.diagnose import (
     ablate,
     bisect,
     ddmin,
+    flip,
     minimise,
     replay,
     reset,
@@ -287,3 +288,58 @@ def test_nested_clock_edges_report_the_most_general_class_that_fails(
     assert m.config.clock.instant is not None
     assert edge_class(m.config.clock.instant, "UTC") == expected
     assert bug(m.config)  # the reported instant still triggers the bug
+
+
+def test_a_failure_at_the_baseline_value_is_flipped_back(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    """Regression (dogfood dateutil): fails only under tz=UTC, which is the baseline."""
+    fake(lambda c: c.tz == "UTC")
+    failing = SAMPLED.model_copy(update={"tz": "UTC"})
+    with Store(tmp_path) as store:
+        abl = ablate(failing, V, (V, P), tmp_path, store, runs=2)
+        assert abl.necessary_knobs == []  # every reset still fails: the old "uncontrolled"
+        flipped = flip(abl, SAMPLED, V, tmp_path, store, runs=2)
+    assert flipped.necessary_knobs == ["tz"]
+    assert flipped.passes_with == {"tz": "tz: America/New_York"}
+    assert flipped.config == abl.config  # the failing (baseline) config is kept
+    assert [s.knob for s in flipped.steps[len(abl.steps) :]] == ["hash_seed", "random_seed", "tz"]
+
+
+def test_flip_finds_nothing_when_no_single_knob_passes(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    fake(lambda c: True)
+    with Store(tmp_path) as store:
+        abl = ablate(SAMPLED, V, (V, P), tmp_path, store, runs=2)
+        assert flip(abl, SAMPLED, V, tmp_path, store, runs=2).necessary_knobs == []
+
+
+def test_flipping_tz_keeps_the_local_wall_time(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    """D39 for flip too: a zone flip must not also move the local date/hour."""
+    seen: list[TrialConfig] = []
+    fake(lambda c: seen.append(c) is None and c.tz == "UTC")
+    with Store(tmp_path) as store:
+        abl = ablate(SAMPLED.model_copy(update={"tz": "UTC"}), V, (V, P), tmp_path, store, runs=2)
+        flip(abl, SAMPLED, V, tmp_path, store, runs=2)
+    base = abl.config.clock.instant
+    assert base is not None
+    [ny] = {c.config_id: c for c in seen if c.tz == "America/New_York"}.values()
+    assert ny.clock.instant is not None
+    local = ny.clock.instant.astimezone(ZoneInfo("America/New_York"))
+    assert local.replace(tzinfo=None) == base.replace(tzinfo=None)
+
+
+def test_unneeded_order_keeps_a_smaller_test_set(
+    fake: Callable[[Fails], None], tmp_path: Path
+) -> None:
+    """Dogfood dateutil: an alone config grew to the whole selection at the order step."""
+    fake(lambda c: c.tz == "America/New_York")
+    alone = explicit(SAMPLED, [V])
+    with Store(tmp_path) as store:
+        result = ablate(alone, V, (V, P, "t.py::other"), tmp_path, store, runs=2)
+    assert result.necessary_knobs == ["tz"]
+    assert result.config.nodeids == [V]
+    assert all(len(s.replay.trial_ids) == 2 for s in result.steps)

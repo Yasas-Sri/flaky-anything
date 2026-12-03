@@ -16,6 +16,7 @@ from flaky_anything.knobs.base import Knob, replace
 from flaky_anything.knobs.clock import edge_class, edges
 from flaky_anything.knobs.order import explicit
 from flaky_anything.knobs.registry import KNOBS
+from flaky_anything.runner import TrialResult
 from flaky_anything.selection import collect
 from flaky_anything.store import Store
 
@@ -90,6 +91,8 @@ class Ablation(BaseModel):
     necessary_knobs: list[str]  # registry order
     config: TrialConfig  # the failing config with every unnecessary knob at baseline
     steps: list[AblationStep]
+    # Set by `flip`: the baseline value itself fails; knob -> describe(the value it passes with)
+    passes_with: dict[str, str] = {}
 
 
 def reset(config: TrialConfig, knob: Knob[Any], selection: Sequence[str]) -> TrialConfig:
@@ -139,6 +142,16 @@ def ablate(
             rep = replay(candidate, nodeid, project_root, store, runs, jobs, python)
             steps.append(AblationStep(knob=knob.name, replay=rep, necessary=not rep.deterministic))
             if rep.deterministic:  # ponytail: a partial rate (0 < r < 0.9) counts as necessary
+                if knob.name == "order":
+                    # Order is not needed: keep the smaller test set (in collection order) if it
+                    # still fails, so later steps don't replay the whole selection (dogfood:
+                    # dateutil re-ran a 2918-test file 160 times).
+                    same = replace(config, order=OrderSpec())
+                    if len(same.nodeids) < len(candidate.nodeids):
+                        srep = replay(same, nodeid, project_root, store, runs, jobs, python)
+                        steps.append(AblationStep(knob="order", replay=srep, necessary=False))
+                        if srep.deterministic:
+                            candidate = same
                 config = candidate
                 necessary.discard(knob.name)
                 again = again or kept
@@ -147,6 +160,49 @@ def ablate(
                 kept = True
     names = [k.name for k in knobs if k.name in necessary]
     return Ablation(necessary_knobs=names, config=config, steps=steps)
+
+
+def flip(
+    ablation: Ablation,
+    passing: TrialConfig,
+    nodeid: str,
+    project_root: Path,
+    store: Store,
+    runs: int = REPLAYS,
+    jobs: int = 1,
+    python: str = sys.executable,
+    knobs: Sequence[Knob[Any]] = KNOBS,
+) -> Ablation:
+    """Ablation found nothing: `nodeid` still fails with every knob at baseline. The baseline
+    value itself may be the failing one (dogfood: a test failing only under tz=UTC). Apply one
+    knob at a time from `passing`, a config it passed under; the first whose value stops the
+    failure is necessary, its failing value being the baseline's."""
+    # ponytail: order is not flipped (minimise assumes collection order passes) and only single
+    # knobs are tried; pairs and order when a real suite needs them
+    steps = list(ablation.steps)
+    cfg = ablation.config
+    for knob in knobs:
+        value = getattr(passing, knob.name)
+        candidate = knob.apply(cfg, value)
+        if knob.name == "order" or candidate == cfg:
+            continue
+        if knob.name == "tz" and cfg.clock.instant is not None:  # keep the local wall time (D39)
+            wall = cfg.clock.instant.astimezone(ZoneInfo(cfg.tz or "UTC")).replace(tzinfo=None)
+            instant = wall.replace(tzinfo=ZoneInfo(value or "UTC")).astimezone(timezone.utc)
+            candidate = replace(candidate, clock=cfg.clock.model_copy(update={"instant": instant}))
+        # at least REPLAYS runs: "passes" here is a claim that this value fixes it
+        rep = replay(candidate, nodeid, project_root, store, max(runs, REPLAYS), jobs, python)
+        passes = rep.rate <= 1 - DETERMINISTIC
+        steps.append(AblationStep(knob=knob.name, replay=rep, necessary=passes))
+        if passes:
+            return ablation.model_copy(
+                update={
+                    "necessary_knobs": [knob.name],
+                    "steps": steps,
+                    "passes_with": {knob.name: knob.describe(value)},
+                }
+            )
+    return ablation.model_copy(update={"steps": steps})
 
 
 class Minimal(BaseModel):
@@ -289,7 +345,7 @@ def classify(replay: Replay, ablation: Ablation | None, minimal: Minimal | None)
     if not replay.deterministic or ablation is None or minimal is None:
         return "uncontrolled"
     knobs = ablation.necessary_knobs
-    if not knobs:  # fails with every knob at baseline: what made it pass is outside our knobs
+    if not knobs:  # fails at baseline and no single knob value flips it: outside our knobs
         return "uncontrolled"
     if len(knobs) > 1:
         return "combined"
@@ -303,13 +359,31 @@ def classify(replay: Replay, ablation: Ablation | None, minimal: Minimal | None)
     return SINGLE_KNOB[knob]
 
 
+def _file(nodeid: str) -> str:
+    return nodeid.split("::", 1)[0]
+
+
+def narrow(config: TrialConfig, ran: Sequence[str], nodeid: str) -> TrialConfig | None:
+    """`config` cut to the tests of `nodeid`'s file that ran up to it, in run order (`ran`: a
+    failing trial's run order). Tests after the victim cannot affect it, most order bugs live
+    in one file, and one file replays in a fraction of the suite's time. None if no smaller."""
+    before = list(ran[: list(ran).index(nodeid) + 1]) if nodeid in ran else []
+    mine = [n for n in before if _file(n) == _file(nodeid)]
+    return explicit(config, mine) if mine and mine != config.nodeids else None
+
+
+def _ran_other_files_first(trial: TrialResult, nodeid: str) -> bool:
+    ran = [r.nodeid for r in trial.results]
+    return any(_file(n) != _file(nodeid) for n in ran[: ran.index(nodeid)])
+
+
 class Diagnosis(BaseModel):
     """Why `nodeid` fails, with the evidence (every replay is a stored trial)."""
 
     nodeid: str
     category: str
-    config_id: str  # the failing config that was diagnosed
-    measured_rate: float  # its replay fail rate
+    config_id: str  # the failing config that was diagnosed (`replay` may be of a narrowed copy)
+    measured_rate: float  # fail rate of `replay`
     signature_id: str | None  # failure signature in that config's first failing trial
     necessary_knobs: list[str] = []
     minimal_config: TrialConfig | None = None  # None when uncontrolled: nothing to reproduce
@@ -345,25 +419,64 @@ def diagnose(
         config = store.config(config_id)
         trial = store.failing_trial(config_id, nodeid)
         sig = store.signature_of(trial.trial_id, nodeid) if trial else None
-        rep = replay(config, nodeid, project_root, store, replays, jobs, python)
-        result = Diagnosis(
-            nodeid=nodeid,
-            category=classify(rep, None, None),
-            config_id=config_id,
-            measured_rate=rep.rate,
-            signature_id=sig.id if sig else None,
-            replay=rep,
-        )
-        if rep.deterministic:
-            selection = collect(project_root, python=python)
-            if nodeid not in selection:
-                raise FlakyAnythingError(
-                    f"{nodeid} is not collected any more", hint="check the node id"
-                )
-            abl = ablate(config, nodeid, selection, project_root, store, replays, jobs, python)
-            mini = minimise(
-                abl, nodeid, selection, project_root, store, bisect_replays, jobs, python
+        # The victim's own file first (fast); the whole failing config if that does not fail
+        # deterministically, or fails for a reason no knob explains (e.g. a state-setter that
+        # lives in another file).
+        small = narrow(config, [r.nodeid for r in trial.results], nodeid) if trial else None
+        # the victim alone first: most non-order bugs fail alone, and one test replays fastest
+        only = explicit(config, [nodeid])
+        alone = None if only in (small, config) else only
+        selection: list[str] | None = None
+        for cfg in [c for c in (alone, small, config) if c is not None]:
+            rep = replay(cfg, nodeid, project_root, store, replays, jobs, python)
+            result = Diagnosis(
+                nodeid=nodeid,
+                category=classify(rep, None, None),
+                config_id=config_id,
+                measured_rate=rep.rate,
+                signature_id=sig.id if sig else None,
+                replay=rep,
             )
+            if not rep.deterministic:
+                continue
+            if cfg is not config and sig is not None:
+                got = store.signature_of(rep.failed_trial_ids[0], nodeid)
+                # same exception at the same place; messages may differ (they print state)
+                if got is None or (got.exc_type, got.normalized_frames) != (
+                    sig.exc_type,
+                    sig.normalized_frames,
+                ):
+                    continue  # the file alone fails differently from the hunt's run
+            if selection is None:
+                selection = collect(project_root, python=python)
+                if nodeid not in selection:
+                    raise FlakyAnythingError(
+                        f"{nodeid} is not collected any more", hint="check the node id"
+                    )
+            # order baseline of a narrowed config: its file in collection order
+            mine = [n for n in selection if _file(n) == _file(nodeid)]
+            sel = selection if cfg is config else mine
+            abl = ablate(cfg, nodeid, sel, project_root, store, replays, jobs, python)
+            failed_under = set(store.failing_config_ids(nodeid))
+            passing = [c for c in store.passing_config_ids(nodeid) if c not in failed_under]
+            if not abl.necessary_knobs and passing:
+                abl = flip(
+                    abl,
+                    store.config(passing[0]),
+                    nodeid,
+                    project_root,
+                    store,
+                    replays,
+                    jobs,
+                    python,
+                )
+            if cfg is not config and not abl.necessary_knobs:
+                continue
+            if cfg is alone and "order" in abl.necessary_knobs:
+                continue  # order needs the other tests: diagnose with them
+            mini = minimise(abl, nodeid, sel, project_root, store, bisect_replays, jobs, python)
+            if cfg is small and mini.brittle and trial and _ran_other_files_first(trial, nodeid):
+                continue  # the missing state may come from another file: use the whole run
             result = result.model_copy(
                 update={
                     "category": classify(rep, abl, mini),
@@ -374,6 +487,11 @@ def diagnose(
                     "combination": mini.combination,
                     "explanation": [
                         k.describe(getattr(mini.config, k.name))
+                        + (
+                            f" (passes with {abl.passes_with[k.name]})"
+                            if k.name in abl.passes_with
+                            else ""
+                        )
                         for k in KNOBS
                         if k.name in abl.necessary_knobs
                     ],
@@ -381,6 +499,7 @@ def diagnose(
                     "minimal": mini,
                 }
             )
+            break
         store.save_diagnosis(nodeid, result.model_dump_json())
     return result
 
